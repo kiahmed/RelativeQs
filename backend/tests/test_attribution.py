@@ -1,6 +1,6 @@
 """Tests for the driver attribution engine (design doc section 3).
 
-All offline: synthetic data only, no network, no real Redis.
+All offline: synthetic data only, no network.
 """
 import numpy as np
 import pandas as pd

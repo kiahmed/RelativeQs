@@ -1,6 +1,6 @@
 """Tests for the cross-day stability engine (design doc section 6).
 
-All offline: synthetic multi-session data only, no network, no real Redis.
+All offline: synthetic multi-session data only, no network.
 """
 import pandas as pd
 import pytest

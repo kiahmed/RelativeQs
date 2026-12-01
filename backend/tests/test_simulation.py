@@ -1,7 +1,7 @@
 """Acceptance test: incremental session simulation through the full stack.
 
 Feeds a synthetic 240-bar session in 30-bar chunks (simulated poll cycles)
-through the IntradayHistoryStore (fakeredis, NO real Redis, NO network) and the
+through the in-memory IntradayHistoryStore (NO network) and the
 three engines (lead/lag -> score -> projection), exactly like the live poll loop.
 
 Asserts the contract acceptance criteria:
@@ -15,10 +15,7 @@ Run with output:  python3 -m pytest tests/test_simulation.py -q -s
 import pandas as pd
 import pytest
 
-import fakeredis.aioredis
-
 from app.config import settings
-from app.services.cache import RedisCache
 from app.services.history_store import IntradayHistoryStore
 from app.core.lead_lag import LeadLagEngine
 from app.core.intraday_score import IntradayScoreEngine
@@ -35,10 +32,7 @@ CHUNK = 30
 
 @pytest.fixture
 def store():
-    cache = RedisCache()
-    # Inject a fakeredis client so nothing touches a real Redis / network.
-    cache._client = fakeredis.aioredis.FakeRedis()
-    return IntradayHistoryStore(cache=cache, retention_days=5)
+    return IntradayHistoryStore()
 
 
 @pytest.mark.asyncio

@@ -1,38 +1,34 @@
 """Phase-2 acceptance / simulation test (design doc section 10).
 
-Feeds a multi-session synthetic history through a fakeredis-backed
-IntradayHistoryStore and runs ALL Phase-2 engines, asserting the full
-acceptance contract on a single coherent scenario:
+Feeds ONE extended trading day (04:00 pre-market -> 20:00 after-hours) through
+the in-memory IntradayHistoryStore in poll-cycle chunks and runs ALL Phase-2
+engines, asserting the full acceptance contract on a single coherent scenario:
 
   - a "broad rally" where SMH is the planted leader (lead = 3m) and the whole
     sector universe co-moves with it (coupled regime, broad participation);
-  - same planted leader on every session so cross-day stability is tradeable.
+  - same planted leader all day so intraday stability is tradeable. Nothing
+    from earlier days is used.
 
 Assertions (one per feature):
   #1 Driver attribution : top contributor == planted driver (SMH), high
                           explained_share.
   #3 Confirmation gate  : state == "confirmed" on the broad aligned rally.
   #5 Correlation regime : regime == "coupled", signals_reliable True.
-  #2 Stability          : verdict == "tradeable" once >= STABILITY_MIN_SESSIONS.
+  #2 Stability          : verdict == "tradeable" once >= STABILITY_MIN_SESSIONS
+                          two-hour windows of the day.
   #4 Hit-rate           : status "ok", hit_rate > baseline, edge > 0, and the
                           AUTO horizon == the planted lead.
 
-Everything is offline: synthetic data + fakeredis only. NO network, NO real
-Redis. Run with output:
+Everything is offline: synthetic data only. NO network. Run with
+output:
 
     python3 -m pytest tests/test_simulation_phase2.py -q -s
 """
-from datetime import datetime, timedelta
-from zoneinfo import ZoneInfo
-
 import numpy as np
 import pandas as pd
 import pytest
 
-import fakeredis.aioredis
-
 from app.config import settings
-from app.services.cache import RedisCache
 from app.services.history_store import IntradayHistoryStore
 from app.core.lead_lag import LeadLagEngine
 from app.core.intraday_score import IntradayScoreEngine
@@ -48,9 +44,10 @@ PLANTED_LEADER = "SMH"
 PLANTED_LAG = 3
 N_BARS = 240
 CHUNK = 30
-# Per-day RNG seeds. Each individually produces SMH-leader / coupled / confirmed
-# / SMH-attribution (validated offline). >= STABILITY_MIN_SESSIONS days planted.
-DAY_SEEDS = [1, 2, 4, 5]
+# One extended day: 04:00 -> 20:00 ET = 960 one-minute bars.
+DAY_BARS = 960
+DAY_START = "2026-06-02 04:00"
+DAY_SEED = 1
 
 UNIVERSE = ["QQQ", "XLK", "SMH", "MAGS", "IGV",
             "XLY", "XLF", "XLI", "IWM", "XLE", "XLP", "TLT"]
@@ -98,40 +95,13 @@ def make_broad_rally_session(n_bars: int = N_BARS, seed: int = 0,
     return df
 
 
-@pytest.fixture
-def store():
-    cache = RedisCache()
-    cache._client = fakeredis.aioredis.FakeRedis()
-    # retention long enough to cover the planted calendar span
-    return IntradayHistoryStore(cache=cache, retention_days=10), cache
-
-
-def _et_date(offset_back: int) -> str:
-    today = datetime.now(ZoneInfo("America/New_York")).date()
-    return (today - timedelta(days=offset_back)).strftime("%Y-%m-%d")
-
-
 @pytest.mark.asyncio
-async def test_phase2_acceptance(store):
-    history, cache = store
-    n_days = len(DAY_SEEDS)
-    assert n_days >= settings.STABILITY_MIN_SESSIONS
+async def test_phase2_acceptance():
+    history = IntradayHistoryStore()
 
-    # ---- seed prior sessions directly (older days) --------------------- #
-    # Dates are real-today-relative so get_recent_sessions() (which walks back
-    # from ET today) finds them. The MOST RECENT day is "today" and is fed in
-    # chunks below to exercise the live poll-loop path (append_bars).
-    session_dates = [_et_date(n_days - 1 - i) for i in range(n_days)]
-    today_date = session_dates[-1]
-
-    for ds, seed in zip(session_dates[:-1], DAY_SEEDS[:-1]):
-        frame = make_broad_rally_session(seed=seed, start=ds + " 09:30")
-        payload = IntradayHistoryStore._frame_to_payload(frame)
-        await cache.set("bars:" + ds, payload, expire=10 * 86400)
-
-    # ---- feed TODAY in chunks through the store (poll cycles) ---------- #
+    # ---- feed the day in chunks through the store (poll cycles) -------- #
     today_session = make_broad_rally_session(
-        seed=DAY_SEEDS[-1], start=today_date + " 09:30")
+        n_bars=DAY_BARS, seed=DAY_SEED, start=DAY_START)
 
     ll_engine = LeadLagEngine()
     score_engine = IntradayScoreEngine()
@@ -142,7 +112,7 @@ async def test_phase2_acceptance(store):
     hr_engine = HitRateEngine()
 
     final = None
-    for start in range(0, N_BARS, CHUNK):
+    for start in range(0, DAY_BARS, CHUNK):
         chunk = today_session.iloc[start:start + CHUNK]
         await history.append_bars(chunk)
         bars = await history.get_session_bars()
@@ -154,16 +124,14 @@ async def test_phase2_acceptance(store):
         confirmation = conf_engine.compute(bars, lead_lag, score)
         correlation = corr_engine.compute(bars)
 
-        sessions = await history.get_recent_sessions()
-        stability = stab_engine.compute(sessions, lead_lag)
-        recent = await history.get_recent_bars()
-        hit_rate = hr_engine.compute(recent, lead_lag)
+        stability = stab_engine.compute_intraday(bars, lead_lag)
+        hit_rate = hr_engine.compute(bars, lead_lag)
 
         final = {
             "lead_lag": lead_lag, "score": score, "attribution": attribution,
             "confirmation": confirmation, "correlation": correlation,
             "stability": stability, "hit_rate": hit_rate,
-            "sessions": [d for d, _ in sessions],
+            "sessions": [history.session_date],
         }
 
     f = final
@@ -174,7 +142,7 @@ async def test_phase2_acceptance(store):
     # ---- visible report (shows in -s mode) ---------------------------- #
     print()
     print("=== Phase-2 acceptance ===")
-    print(f"sessions stored : {f['sessions']}")
+    print(f"day held        : {f['sessions']}")
     print(f"leader          : {ll['leader']['symbol']} @ "
           f"{ll['leader']['lag_minutes']}m (planted {PLANTED_LEADER}/{PLANTED_LAG})")
     top = attribution["contributors"][0]
@@ -187,7 +155,7 @@ async def test_phase2_acceptance(store):
           f"avg_corr={correlation['avg_pairwise_corr']:.2f} "
           f"reliable={correlation['signals_reliable']}")
     print(f"#2 stability    : {stability['verdict']} "
-          f"sessions={stability['sessions_analyzed']} "
+          f"windows={stability['sessions_analyzed']} "
           f"persistence={stability['lead_persistence']:.2f} "
           f"median_lag={stability['median_lag']}")
     print(f"#4 hit_rate     : {hit_rate['status']} hit={hit_rate['hit_rate']:.3f} "

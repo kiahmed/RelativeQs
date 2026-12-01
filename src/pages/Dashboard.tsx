@@ -241,9 +241,9 @@ const TIPS = {
   correlationRegime:
     'Whether the tech sectors are moving together right now. Together = the lead/lag and rotation signals are reliable. Doing their own thing = treat those signals as noise today.',
   stability:
-    'Whether the same sector keeps leading day after day. TRADEABLE = a consistent leader. UNSTABLE = it keeps changing. GATHERING = not enough sessions yet.',
+    'Whether the same sector keeps leading through today, from pre-market to after-hours, measured in 2-hour windows. TRADEABLE = a consistent leader. UNSTABLE = it keeps changing. GATHERING = not enough of the day yet.',
   hitRate:
-    'How often QQQ actually followed the leader in the past. Compare it to the baseline — being above it is what counts.',
+    'How often QQQ actually followed the leader earlier today. Compare it to the baseline — being above it is what counts.',
   rollingCorr:
     'How closely QQQ tracks XLK and SMH over time (1.0 = moving in lock-step). Falling = leadership is breaking down, often an early warning.',
   breadth:

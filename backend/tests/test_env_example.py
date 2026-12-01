@@ -37,6 +37,5 @@ def test_example_has_only_placeholders():
     text = EXAMPLE.read_text(encoding="utf-8")
     assert not re.search(r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}", text), "looks like a real JWT"
     assert not re.search(r"sk_live_|pk_live_|rk_live_", text), "live Stripe key"
-    assert not re.search(r"rediss?://[^\s@/]+:[^\s@/]+@", text), "Redis URL with credentials"
     assert not re.search(r"https://(?!YOUR-PROJECT-REF)[a-z0-9]{20}\.supabase\.co", text), \
         "real Supabase project ref"

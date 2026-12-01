@@ -33,7 +33,15 @@ from app.config import settings
 from app import alerts, auth
 from app.daily_capture import DailyCapture
 
-app = FastAPI(title="RelativeQs - Backend")
+# /docs, /redoc and /openapi.json publish a map of every route (including the gated
+# ones), so they are off unless explicitly enabled for local development.
+_docs_on = os.getenv("ENABLE_API_DOCS", "false").lower() == "true"
+app = FastAPI(
+    title="RelativeQs - Backend",
+    docs_url="/docs" if _docs_on else None,
+    redoc_url="/redoc" if _docs_on else None,
+    openapi_url="/openapi.json" if _docs_on else None,
+)
 
 # Allow local frontend origins; adjust for production.
 # 5173 = `npm run dev` (Vite dev server), 4173 = `npm run preview` (built app).
@@ -80,13 +88,6 @@ async def shutdown_event():
     task = getattr(app.state, "_market_task", None)
     if task:
         task.cancel()
-    # push any bar history still waiting for its throttled Redis write
-    try:
-        from app.services.cache import RedisCache
-        n = await RedisCache.flush_dirty()
-        logger.info("[CACHE] flushed %d unsaved key(s) to Redis on shutdown", n)
-    except Exception:
-        logger.exception("[CACHE] shutdown flush failed")
 
 
 def _market_closed_et(now_utc):
@@ -121,19 +122,21 @@ async def _poll_and_broadcast():
     from datetime import datetime, timezone
     from zoneinfo import ZoneInfo
     from app.services.cache import (
-        RedisCache, SNAPSHOT_KEY, QQQ_SCORE_KEY, PREDICTION_KEY, ROTATION_KEY,
+        MemoryCache, SNAPSHOT_KEY, QQQ_SCORE_KEY, PREDICTION_KEY, ROTATION_KEY,
     )
     from app.services.history_store import IntradayHistoryStore
     from app.services.rotation_store import RotationStore
 
-    cache = RedisCache()
+    cache = MemoryCache()
     rotation_store = RotationStore()
     # Guard so the after-hours finalize writes at most once per calendar date
     # per process (the loop keeps spinning every poll interval after the close).
     finalized_date = None
-    # One history store for the loop's lifetime: it accumulates 1m bars across
-    # cycles so the lead/lag engine sees the whole session, not just one fetch.
-    history_store = IntradayHistoryStore(cache=cache)
+    # One history store for the loop's lifetime: it accumulates the current
+    # trading day's 1m bars (pre-market -> after-hours) in memory across cycles,
+    # so the engines see the whole day, not just one fetch. Nothing carries over
+    # to the next day.
+    history_store = IntradayHistoryStore()
     # Keep the cached payloads alive a few cycles longer than the poll interval
     # so one slow/failed fetch doesn't leave the API serving an empty cache.
     cache_ttl = max(int(settings.POLL_INTERVAL_SECONDS) * 3, 60)
@@ -146,7 +149,7 @@ async def _poll_and_broadcast():
         # One failed cycle must not kill the loop — log it and try again next tick.
         try:
             # use_cache=False: the poll interval is the throttle, so each cycle
-            # pulls genuinely fresh data and writes it to Redis for the API/UI.
+            # pulls genuinely fresh data and caches it for the API/UI.
             snapshot = await market.fetch_snapshot(use_cache=False)
             qqq_score = await market.fetch_qqq_score()
             # The score is computed from daily bars, so its "price" is pinned to
@@ -180,7 +183,7 @@ async def _poll_and_broadcast():
             except Exception:
                 logger.exception("[POLL] failed to backfill qqq_score from prediction")
 
-            # publish the freshest payloads to Redis — this is the process that
+            # cache the freshest payloads — this is the process that
             # keeps the cache the frontend reads continuously up to date.
             await cache.set(SNAPSHOT_KEY, snapshot, expire=cache_ttl)
             await cache.set(QQQ_SCORE_KEY, qqq_score, expire=cache_ttl)

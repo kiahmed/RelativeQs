@@ -43,7 +43,7 @@ measuring, from live market data:
 - *Honest about what can't be seen.* Rotation is an inference from relative
   return and dollar-volume (real fund flows settle end-of-day), and says
   "unaccounted" when nothing in the universe explains a move.
-- *Singleton poller.* One backend instance owns the Redis keys (see §3.3).
+- *Singleton poller.* One backend instance holds the day's state in memory (see §3.3).
 
 **Out of scope:** order execution, personalised advice, anything that needs
 account data, a hosted multi-tenant backend (the backend runs on one local
@@ -61,7 +61,7 @@ machine behind a Cloudflare tunnel; see `DEPLOYMENT.md`).
 | FR-4 | Composite intraday score + probability-up, and a short-horizon projection (default 15 min) | `core/intraday_score.py`, `core/projection.py` | Implemented |
 | FR-5 | Confirmation gate: do enough non-leader names agree with the leader's direction | `core/confirmation.py` | Implemented |
 | FR-6 | Driver attribution: which tracked engines are carrying QQQ's move | `core/attribution.py` | Implemented |
-| FR-7 | Cross-day stability / tradeability verdict for the current leader | `core/stability.py` | Implemented |
+| FR-7 | Intraday stability / tradeability verdict for the current leader (2-hour windows of today's session) | `core/stability.py` | Implemented |
 | FR-8 | Leader hit-rate: when the leader moves, how often QQQ follows over 5/15/30 min | `core/hit_rate.py` | Implemented |
 | FR-9 | Correlation regime: coupled vs fragmenting over a short trailing window | `core/correlation_regime.py` | Implemented |
 | FR-10 | Nasdaq-100 breadth, equal-weight and cap-weight, with divergence | `core/breadth.py`, `services/holdings.py` | Implemented |
@@ -72,7 +72,7 @@ machine behind a Cloudflare tunnel; see `DEPLOYMENT.md`).
 | FR-15 | Long-horizon QQQ score from daily bars (`/qqq-score`) | `core/qqq_score.py` | Implemented |
 | FR-16 | Accounts, sessions, Pro plan: Supabase Auth, Stripe checkout + webhook | `app/auth.py`, `app/billing.py` | Implemented |
 | FR-17 | Pro CSV export of history, alert preferences | `app/api.py` | Implemented |
-| FR-18 | Whole-backend access control (service token or Supabase JWT) | `app/auth.py` | Implemented 2026-10-12 |
+| FR-18 | Whole-backend access control (service token or Supabase JWT), except `/api/health` and the public `/api/ai-dependency` teaser | `app/auth.py` | Implemented 2026-10-12 |
 | FR-19 | Tokens never appear in logs | `app/logging_config.py` | Implemented 2026-10-12 |
 | FR-21 | Persist the overnight movers once a day at 09:28 ET (one row per mover) to `overnight_movers_stats` | `app/daily_capture.py` | Implemented 2026-10-13 — needs migration 0003 applied |
 | FR-22 | Persist a daily highlights row at 10:05 ET (breadth, rotation, AI dependency last ~2 weeks, internal health, strongest sector, fragility) to `daily_highlights`, joined to the movers on `trade_date` | `app/daily_capture.py` | Implemented 2026-10-13 — needs migration 0003 applied |
@@ -95,7 +95,6 @@ Contact, `/dashboard` and `/account` (login-gated), `/billing/success`.
                   │
         relqs-cloudflared  ──▶  relativeq-backend (FastAPI + poll loop)
                                    │  127.0.0.1:8001 -> 8000 (debug only)
-                                   ├──▶ Upstash Redis   (latest payloads, bar history)
                                    ├──▶ Yahoo Finance   (market data; other providers pluggable)
                                    ├──▶ Supabase        (JWT verify, profiles/plan)
                                    └──▶ Stripe / Resend (optional)
@@ -116,7 +115,7 @@ Deployment details, tunnel creation and the singleton rule are in
    hit-rate → correlation regime → breadth → AI dependency),
 4. computes **rotation** (live session),
 5. kicks off a de-duplicated background **pre-market board** refresh,
-6. writes the four payloads to Redis and **broadcasts** them to websocket clients,
+6. caches the four payloads in memory and **broadcasts** them to websocket clients,
 7. after 16:00 ET on weekdays, settles that day's **rotation backtest** once,
 8. checks for a **breadth-shift alert**.
 
@@ -124,41 +123,30 @@ One failed cycle is logged and skipped; it does not stop the loop.
 
 ### 3.3 State and caching
 
-The backend is one process, so `RedisCache` is a **two-tier cache**
-(`app/services/cache.py`): everything lives in process memory with its TTL, and
-only the per-day bar history is also written to Redis. This keeps a managed
-free plan (Upstash: 500K commands and 10 GB bandwidth per month, 250 MB data)
-well inside its limits — the previous design rewrote every payload to Redis
-each cycle and exhausted the plan.
+The backend is one process, so `MemoryCache` (`app/services/cache.py`) is a
+plain in-process TTL cache shared by the poll loop and the API. There is no
+external cache: earlier designs kept payloads, and later a 7-day bar history,
+in Upstash Redis and used up its free plan; Redis was removed on 2026-11-30.
+
+**Only the AI-dependency read carries across days.** All intraday state (1m
+bars, lead/lag, stability, hit-rate, decoupling) covers the current trading
+day only, from 04:00 ET pre-market through the regular session to 20:00 ET
+after-hours. "The day" is the ET date of the newest bar, so overnight and over
+a weekend the last session (with its after-hours) is still shown until the
+next pre-market starts.
 
 | Store | Holds | Where | Lifetime |
 |---|---|---|---|
 | `snapshot:latest`, `qqq_score:latest`, `prediction:latest`, `rotation:latest` | Latest payload per endpoint | **memory only** | TTL = `max(3 × POLL_INTERVAL, 60 s)` (90 s) |
 | `history:yahoo:1m:…` | 5-day 1-minute price pull | **memory only** | `CACHE_TTL_SECONDS` (300 s) |
-| `bars:<ET date>` (`IntradayHistoryStore`) | The day's accumulated 1-minute bars: JSON `{ISO timestamp: {symbol: close}}` | memory **+ Redis** | `HISTORY_RETENTION_DAYS` (7 d) |
+| `IntradayHistoryStore` | The current trading day's accumulated 1-minute bars (pre-market → after-hours) | **memory only** | until the next day's first bar; rebuilt by the next fetch after a restart |
 | In-process pre-market cache | Overnight board | memory | `PREMARKET_REFRESH_SECONDS` (900 s) |
 | In-process AI-dependency cache | Daily-bar index | memory | `AI_DEPENDENCY_REFRESH_SECONDS` (3600 s) |
 | SQLite `rotation.db` | One settled rotation backtest per date | container disk (lost on rebuild) | until rebuild |
 | Supabase `overnight_movers_stats`, `daily_highlights` (view `daily_picture`) | The morning's movers and the day's key takeaways (§3.5) | Postgres | permanent |
 
-Redis rules:
-
-- **Writes** to `bars:*` are throttled to one per key per `REDIS_FLUSH_SECONDS`
-  (300 s); the latest value is flushed on shutdown. A crash loses at most ~5 min
-  of bars, which the provider backfill refills.
-- **Reads** of `bars:*` hit Redis at most once per hour per key (a missing key is
-  remembered for 5 min), then come from memory.
-- **Redis is best-effort.** Down, over quota, or a malformed `REDIS_URL` → the app
-  runs memory-only; nothing raises.
-- **Budget:** roughly 300 commands/day (~10K/month) and 1–2 GB/month of
-  bandwidth, versus 500K and 10 GB on the free plan. Redis "schema" is just the
-  `bars:<date>` keys; they appear on the first flush, and a cold instance is
-  re-seeded from Yahoo (`HISTORY_BACKFILL_*`).
-- Data lost with Redis: nothing permanent. Everything in it is rebuilt from the
-  provider; the permanent history is in Supabase.
-
-**Singleton rule:** run exactly one backend per Redis database. Two processes
-would each hold their own memory tier and overwrite each other's `bars:<date>`.
+**Singleton rule:** run exactly one backend. The poll loop and the API share
+the process memory that holds the day's bars and the latest payloads.
 
 API handlers read the in-memory payloads; only on a **miss** (just after a
 restart, before the first poll cycle completes) do they compute on demand
@@ -262,13 +250,13 @@ unless noted. Responses are JSON.
 | Method + path | Returns | Source / freshness | Access |
 |---|---|---|---|
 | `GET /api/health` | `{"status":"ok"}` | live | **Open** |
-| `GET /api/snapshot` | `timestamp`, `signals{}`, `flow_series[]` | Redis, ≤ one poll old | Token |
-| `GET /api/qqq-score?interval=1d&period=2y` | long-horizon score: `direction`, `probability`, `fragility`, momentum groups, `lead_lag`, `recent_qqq` | Redis for the default params; computed on demand otherwise | Token |
-| `GET /api/prediction` | full intraday payload: `status`, `bars_used`, `universe`, `target`, `lead_lag`, `lead_lag_tf`, `score`, `projection`, `attribution`, `confirmation`, `correlation_regime`, `stability`, `hit_rate`, `breadth`, `ai_dependency` | Redis, ≤ one poll old | Token |
-| `GET /api/rotation` | rotation flow payload (`session`, `windows`, `asof`, per-window verdicts) | Redis, ≤ one poll old | Token |
+| `GET /api/snapshot` | `timestamp`, `signals{}`, `flow_series[]` | memory, ≤ one poll old | Token |
+| `GET /api/qqq-score?interval=1d&period=2y` | long-horizon score: `direction`, `probability`, `fragility`, momentum groups, `lead_lag`, `recent_qqq` | memory for the default params; computed on demand otherwise | Token |
+| `GET /api/prediction` | full intraday payload: `status`, `bars_used`, `universe`, `target`, `lead_lag`, `lead_lag_tf`, `score`, `projection`, `attribution`, `confirmation`, `correlation_regime`, `stability`, `hit_rate`, `breadth`, `ai_dependency` | memory, ≤ one poll old | Token |
+| `GET /api/rotation` | rotation flow payload (`session`, `windows`, `asof`, per-window verdicts) | memory, ≤ one poll old | Token |
 | `GET /api/rotation/history?limit=30` | `{"history":[…]}` settled daily backtests | SQLite | Token |
 | `GET /api/premarket` | `status`, `asof`, `phase`, `minutes_to_open`, `tape{nq,es,asia,europe,breadth_up,cap_breadth_up}`, `open_lean{dir,hist_hit,basis}`, `movers[]` | in-process cache, ≤ 15 min | Token |
-| `GET /api/ai-dependency` | `status`, `dependency_now`, `change`, `change_lookback_days`, `themes[]`, `headline`, history | cached prediction or daily cache | Token |
+| `GET /api/ai-dependency` | `status`, `dependency_now`, `change`, `change_lookback_days`, `themes[]`, `headline`, history | memory only — the poll loop's copy; never fetches upstream (a cold cache returns `status: warming_up`) | **Open** (landing-page teaser; `Cache-Control: public, max-age=300` when ready) |
 | `POST /api/score` | body `{"signals":{…}}` → `raw_score`, `probability`, `fragility` | computed per call | Token |
 | `GET /api/auth/me` | the verified user | — | Supabase JWT |
 | `GET /api/export/history.csv` | CSV of history | computed | Supabase JWT + Pro |
@@ -322,8 +310,14 @@ Guidance for integrators:
 
 ## 6. Access control
 
-Every `/api` route except `/api/health` and the Stripe webhook, and the
-websocket, require **one of**:
+Three tiers:
+
+- **Open** (no token): `GET /api/health` (container healthcheck) and
+  `GET /api/ai-dependency` (the AI-stack teaser the landing page shows to visitors
+  who haven't signed up). Nothing else is open; adding to this set is a deliberate
+  decision, enforced by `test_routes_are_gated_except_the_open_ones`.
+- **Signed in or service token:** every other `/api` route (bar the Stripe webhook,
+  which is signature-verified) and the websocket require **one of**:
 
 1. **A Supabase session token** (`Authorization: Bearer <JWT>`) — what the SPA
    sends after login. Verified as HS256 (`SUPABASE_JWT_SECRET`) or ES256/RS256
@@ -331,6 +325,16 @@ websocket, require **one of**:
 2. **The service token** `RELQ_API_TOKEN` — a static shared secret for
    server-to-server callers. Compared in constant time. Unset means service
    access is disabled (JWT only).
+
+The open `/api/ai-dependency` route can **never trigger an upstream fetch**: it serves
+only what the poll loop already computed (cached prediction, then the in-process daily
+cache, else a `warming_up` placeholder), so anonymous traffic cannot make the origin
+download market data or get it throttled by the data provider. Tests fire 20 concurrent
+cold calls and assert zero downloads. It still has no inbound rate limit (F-6), and its
+ready response is CDN-cacheable for 5 minutes.
+
+The interactive API docs (`/docs`, `/redoc`, `/openapi.json`) are **off** unless
+`ENABLE_API_DOCS=true`, because they publish a map of every gated route.
 
 Pro-only routes (`export/history.csv`, `alerts/*`) additionally check the user's
 `plan` in the Supabase `profiles` table. The prediction payload itself is served
@@ -433,13 +437,16 @@ link back to their request.
 | F-16 | ~~Persist the 09:28 ET overnight movers and a 10:05 ET daily highlights row to Supabase, joined on `trade_date`~~ | Owner request, 2026-10-13 — §3.5, `supabase/migrations/0003_daily_picture.sql` | Done 2026-10-13 (apply migration 0003, then `make be-up`) |
 | F-6 | **Inbound rate limiting** per token / per IP (the other half of the `backend/README.md` item) | `backend/README.md`; needed by §5.3 | Open |
 | F-7 | **Per-caller service tokens** (one per tool, individually revocable) instead of one shared `RELQ_API_TOKEN` | This spec §6 | Open — proposed |
-| F-8 | **Fix the `/rotation` fetch path.** The frontend calls `${BACKEND_URL}/rotation`; the route is `/api/rotation`, so the rotation panel gets 404 | `src/services/marketApi.ts` (`fetchRotation`) | Open — bug |
+| F-8 | ~~Fix the `/rotation` fetch path~~ (the frontend called `/rotation`; the route is `/api/rotation`, so the rotation panel got 404) | `src/services/marketApi.ts` (`fetchRotation`) | Done 2026-10-28 (needs `make deploy-fe`) |
 | F-9 | **Server-side Pro filtering** of `/api/prediction` (today Pro panels are hidden in the UI only) | This spec §6 | Open — needs a product decision |
-| F-10 | **Public teaser decision.** With the whole backend gated, the Landing page's AI-dependency teaser is blank for logged-out visitors. Either exempt `/api/ai-dependency` or serve a static/cached copy | `src/pages/Landing.tsx`, `main.py` router gate | Open — needs a product decision |
+| F-10 | ~~Public teaser: serve the AI-dependency data to logged-out Landing visitors~~ — decided 2026-10-28: only `/api/ai-dependency` is open; every other data route stays gated | `src/pages/Landing.tsx`, `app/api.py` (`public_router`) | Done 2026-10-28 (rate limiting for the open route is F-6) |
 | F-11 | **Redeploy the frontend with the correct tunnel host.** `deploy/.env.production` had a stale hostname, so the deployed site cannot reach the backend until `make deploy-fe` is rerun from the corrected file | `DEPLOYMENT.md`, `deploy/.env.production` | Open — operational |
-| F-12 | **Retire the remaining Fly tooling** (`deploy_to_cloud.sh` backend path, `fly-*` Make targets, `deploy/fly.toml`, `DEPLOYMENT.md` §10) | `Makefile`, `deploy_to_cloud.sh` | Open — proposed |
+| F-12 | ~~Retire the remaining Fly tooling (`deploy_to_cloud.sh` backend path, `fly-*` Make targets, `deploy/fly.toml`, `DEPLOYMENT.md` §10)~~ | `Makefile`, `deploy_to_cloud.sh` | Done 2026-11-30 |
 | F-13 | **Scrub old history.** Early commits still contain real hostnames, a personal email address and session links; removing them needs a history rewrite + force-push, which requires the owner's explicit approval | Security review, 2026-10-12 | Open — needs approval |
 | F-19 | ~~Stay inside the Upstash free tier: keep payload caches in memory, throttle Redis writes to the bar history~~ | Redis plan limit hit, 2026-10-28 — §3.3 | Done 2026-10-28 |
+| F-21 | ~~Intraday state for the current day only (pre-market → after-hours), held in memory; no Redis/Upstash. Stability/hit-rate/decoupling measured within the day; only the AI-dependency read carries across days~~ | Upstash bandwidth notice (7 of 10 GB), 2026-11-30 — §3.3 | Done 2026-11-30 (needs `make be-up`) |
+| F-20 | ~~Retry transient frontend API failures: 5 s wait, at most 2 retries, token re-read each time, then log to the console~~ (a 401 burst right after a page load with a stale/refreshing login token) | `src/services/apiRetry.ts`; observed 2026-10-28 | Done 2026-10-28 (needs `make deploy-fe`) |
+| F-21 | ~~Housekeeping from the security review: stop tracking compiled `__pycache__/*.pyc` (they embed local paths) and ignore them; turn off the public API docs by default~~ | Security review, 2026-10-28 | Done 2026-10-28 (old history still contains the .pyc files — see F-13) |
 | F-17 | **Read access to history**: a read-only API endpoint and/or RLS policy so the dashboard (or sibling tools) can query `daily_picture` | Follow-on to F-16 | Open — proposed |
 | F-18 | **Persist the SQLite rotation backtest in Supabase too** — `rotation.db` lives inside the container (no volume), so it is lost on every rebuild | `services/rotation_store.py`; observed 2026-10-13 | Open — proposed |
 | F-14 | **Real social handles** in the footer | `src/components/Footer.tsx:5` (TODO) | Open |

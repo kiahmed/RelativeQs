@@ -434,7 +434,7 @@ Four pieces, and only one of them is on your machine:
 | Frontend | Vercel | the site itself goes down |
 | Backend + poller | a container on your machine | data freezes; the page still loads |
 | Cloudflare tunnel | your machine → Cloudflare | the site loads but can't fetch anything |
-| Supabase / Upstash | managed cloud | login breaks / history stops persisting |
+| Supabase | managed cloud | login breaks / daily captures stop |
 
 The backend runs **locally**, published to the internet through a Cloudflare
 named tunnel at `https://<api-host>`. So if your machine is
@@ -443,10 +443,11 @@ of this setup — not a bug.
 
 ### The one rule
 
-The backend is a **single-writer poller**. It accumulates the day's intraday
-bars into Upstash, and that history can't be rebuilt after the fact. Never run
-two backends against the same Upstash database — a second one silently
-overwrites the first one's bars. One machine, one backend, one poller.
+The backend is a **single poller**. It holds the current day's intraday bars
+(pre-market through after-hours) in memory and writes the once-a-day captures
+to Supabase. Only the AI-dependency read carries across days. Never run two
+backends — they'd double the Yahoo load and race on the daily captures. One
+machine, one backend, one poller.
 
 ### Daily checks
 
@@ -480,7 +481,7 @@ rebuild the frontend just because the backend bounced.
 | Whole site down | Vercel — is the deployment live? |
 | Site loads, every card empty | is the backend running? `make be-ps` |
 | Cards empty and tunnel probe fails | `make tunnel-status` — connector or DNS |
-| Everything stuck "warming up" | `REDIS_URL` unset — nothing is persisting |
+| Everything stuck "warming up" | normal for the first ~45 min of the day's bars; otherwise `make be-logs` for fetch errors |
 | Data hours stale | poller died: `make be-logs`, then `make be-restart` |
 | Numbers jumping around oddly | two pollers running — see *The one rule* |
 

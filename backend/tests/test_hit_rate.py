@@ -1,6 +1,6 @@
 """Tests for the hit-rate / continuation-probability engine (design section 7).
 
-All offline: synthetic multi-session data only, no network, no real Redis.
+All offline: synthetic multi-session data only, no network.
 Critical contract checks: the AUTO horizon equals the measured leader lag, and
 by_horizon carries the configured fixed horizons (str keys).
 """
@@ -21,7 +21,7 @@ HORIZONS = [5, 15, 30]
 
 
 def _multi_session(dates, lead_symbol="SMH", lead_minutes=PLANTED_LEAD):
-    """Concatenate several planted sessions into one frame (history_store.get_recent_bars)."""
+    """Concatenate several planted sessions into one frame."""
     frames = []
     for i, d in enumerate(dates):
         frames.append(make_synthetic_session(

@@ -26,15 +26,16 @@ def test_thresholds_are_floats():
     assert s.STABILITY_TRADEABLE_PERSISTENCE == 0.6
 
 
-def test_backfill_defaults():
+def test_no_multi_day_bar_history():
+    """Intraday bars are held for the current day only — no retention window and
+    no multi-day backfill. A stability window must fit LEAD_LAG_MIN_BARS bars."""
     s = config_module.settings
-    assert s.HISTORY_BACKFILL_ENABLED is True
-    assert s.HISTORY_BACKFILL_SOURCE in ("provider", "yahoo", "none")
-    assert s.HISTORY_BACKFILL_SOURCE == "provider"
-    assert isinstance(s.HISTORY_BACKFILL_DAYS, int) and s.HISTORY_BACKFILL_DAYS == 7
-    assert isinstance(s.HISTORY_BACKFILL_MIN_SESSIONS, int)
-    # retention should cover the backfill window so seeded days aren't expired early
-    assert s.HISTORY_RETENTION_DAYS >= s.HISTORY_BACKFILL_DAYS
+    for gone in ("HISTORY_RETENTION_DAYS", "HISTORY_BACKFILL_ENABLED",
+                 "HISTORY_BACKFILL_SOURCE", "HISTORY_BACKFILL_DAYS",
+                 "HISTORY_BACKFILL_MIN_SESSIONS"):
+        assert not hasattr(s, gone), gone
+    assert s.STABILITY_WINDOW_MINUTES == 120
+    assert s.STABILITY_WINDOW_MINUTES >= s.LEAD_LAG_MIN_BARS
 
 
 def test_int_window_and_sample_defaults():

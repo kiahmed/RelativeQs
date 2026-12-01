@@ -3,7 +3,7 @@ import os
 import logging
 from typing import Optional
 from app.services.market_data import MarketDataService
-from app.services.cache import RedisCache, SNAPSHOT_KEY, QQQ_SCORE_KEY, PREDICTION_KEY, ROTATION_KEY
+from app.services.cache import MemoryCache, SNAPSHOT_KEY, QQQ_SCORE_KEY, PREDICTION_KEY, ROTATION_KEY
 from app.services.rotation_store import RotationStore
 from app.core.score_engine import ScoreEngine
 from app.config import settings
@@ -17,7 +17,7 @@ logger = logging.getLogger(__name__)
 provider_mode = settings.DATA_PROVIDER or os.getenv("DATA_PROVIDER", "mock")
 market = MarketDataService(mode=provider_mode)
 engine = ScoreEngine()
-cache = RedisCache()
+cache = MemoryCache()
 rotation_store = RotationStore()
 
 @public_router.get("/health")
@@ -30,11 +30,11 @@ async def health():
 @router.get("/snapshot")
 async def snapshot():
     logger.info("[API] GET /snapshot")
-    # Served from the Redis cache the background poll loop keeps fresh; only
-    # compute on demand if the cache is empty (Redis down, or loop not started).
+    # Served from the in-memory cache the background poll loop keeps fresh; only
+    # compute on demand if the cache is empty (loop not started yet).
     snap = await cache.get(SNAPSHOT_KEY)
     if snap:
-        logger.info("[API] Snapshot served from Redis (timestamp=%s)", snap.get("timestamp"))
+        logger.info("[API] Snapshot served from cache (timestamp=%s)", snap.get("timestamp"))
         return snap
     logger.info("[API] Snapshot cache miss — computing on demand")
     snap = await market.fetch_snapshot()
@@ -50,7 +50,7 @@ async def qqq_score(interval: Optional[str] = "1d", period: Optional[str] = "2y"
     if (interval or "1d") == "1d" and (period or "2y") == "2y":
         cached = await cache.get(QQQ_SCORE_KEY)
         if cached:
-            logger.info("[API] QQQ score served from Redis")
+            logger.info("[API] QQQ score served from cache")
             return cached
     score = await market.fetch_qqq_score(period=period or "2y", interval=interval or "1d")
     logger.debug("[API] QQQ score payload: %s", score)
@@ -59,11 +59,11 @@ async def qqq_score(interval: Optional[str] = "1d", period: Optional[str] = "2y"
 @router.get("/prediction")
 async def prediction():
     logger.info("[API] GET /prediction")
-    # Served from the Redis cache the background poll loop keeps fresh; only
-    # compute on demand if the cache is empty (Redis down, or loop not started).
+    # Served from the in-memory cache the background poll loop keeps fresh; only
+    # compute on demand if the cache is empty (loop not started yet).
     cached = await cache.get(PREDICTION_KEY)
     if cached:
-        logger.info("[API] Prediction served from Redis (status=%s)", cached.get("status"))
+        logger.info("[API] Prediction served from cache (status=%s)", cached.get("status"))
         return cached
     logger.info("[API] Prediction cache miss — computing on demand")
     pred = await market.fetch_prediction()
@@ -73,12 +73,12 @@ async def prediction():
 
 @router.get("/rotation")
 async def rotation():
-    """Cross-sector rotation flow (1m). Served from the Redis cache the poll loop
+    """Cross-sector rotation flow (1m). Served from the in-memory cache the poll loop
     keeps fresh; computed on demand only when the cache is cold."""
     logger.info("[API] GET /rotation")
     cached = await cache.get(ROTATION_KEY)
     if cached:
-        logger.info("[API] Rotation served from Redis (session=%s)", cached.get("session"))
+        logger.info("[API] Rotation served from cache (session=%s)", cached.get("session"))
         return cached
     logger.info("[API] Rotation cache miss — computing on demand")
     return await market.fetch_rotation()
@@ -101,16 +101,26 @@ async def premarket():
     return await market.fetch_premarket_board()
 
 
-@router.get("/ai-dependency")
-async def ai_dependency():
-    """Public AI-capex dependency index — structural/daily metric for the
-    landing-page highlight. Served from the cached prediction when warm,
-    otherwise computed on demand (its own in-process daily cache keeps it cheap)."""
+@public_router.get("/ai-dependency")
+async def ai_dependency(response: Response):
+    """OPEN to everyone (no token): the AI-capex dependency index is the public
+    teaser shown on the landing page to visitors who haven't signed up.
+
+    It NEVER triggers an upstream fetch. Anonymous traffic must not be able to
+    make the origin download two years of daily bars for every basket symbol
+    (that gets the IP throttled by Yahoo, ties up the thread pool and breaks the
+    paid product's data). It serves only what the poll loop has already computed:
+    the cached prediction's copy, else the service's in-process daily cache, else
+    a "warming up" placeholder the landing page simply hides. Keep this the only
+    open data route besides /health."""
     logger.info("[API] GET /ai-dependency")
     cached = await cache.get(PREDICTION_KEY)
-    if cached and cached.get("ai_dependency"):
-        return cached["ai_dependency"]
-    return await market.fetch_ai_dependency()
+    result = (cached or {}).get("ai_dependency") or market.cached_ai_dependency()
+    if result and result.get("status") == "ok":
+        response.headers["Cache-Control"] = "public, max-age=300"   # let the CDN absorb repeats
+        return result
+    response.headers["Cache-Control"] = "no-store"
+    return result or market.empty_ai_dependency()
 
 
 # --------------------------------------------------------------------------
