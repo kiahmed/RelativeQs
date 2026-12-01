@@ -234,8 +234,11 @@ export const useMarketStore = create<MarketState>((set) => {
             console.error('Failed to apply snapshot', e)
           }
         })
+        // lastUpdated is owned by the snapshot (its own timestamp): the other
+        // payloads of the same cycle arrive right after it and must not reset
+        // "Updated" to the receipt time.
         anyGlobal.__pf_ws_client.onQQQScore((payload: QQQScore) => {
-          set({ qqqScore: payload, lastUpdated: Date.now() })
+          set({ qqqScore: payload })
         })
         anyGlobal.__pf_ws_client.onPrediction((payload: PredictionPayload) => {
           try {
@@ -243,14 +246,13 @@ export const useMarketStore = create<MarketState>((set) => {
               prediction: payload,
               leadLag: deriveLeadLag(payload),
               qqqHealth: deriveQQQHealth(payload, state.signals),
-              lastUpdated: Date.now(),
             }))
           } catch (e) {
             console.error('Failed to apply prediction', e)
           }
         })
         anyGlobal.__pf_ws_client.onRotation((payload: RotationData) => {
-          set({ rotation: payload, lastUpdated: Date.now() })
+          set({ rotation: payload })
         })
         anyGlobal.__pf_ws_client.connect()
         set({ wsConnected: true })

@@ -216,6 +216,7 @@ def test_member_missing_every_pull_is_dropped_after_tolerance(market, monkeypatc
     out = asyncio.run(market.fetch_ai_dependency(force=True))
     assert out["status"] == "ok" and "AIPO" not in market._ai_hist.columns
     assert market._ai_hist_degraded is True
+    assert out["dropped_members"] == ["AIPO"]          # surfaced, not hidden
     # computed for the dashboard, but never filed at the end-of-day save
     assert asyncio.run(market.fetch_ai_dependency(force=True, fresh_only=True)) is None
 

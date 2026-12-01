@@ -19,6 +19,7 @@ import ProGate from '../components/ProGate'
 import AlertToggle from '../components/AlertToggle'
 import RotationFlow from '../components/RotationFlow'
 import PreMarketRibbon from '../components/PreMarketRibbon'
+import { aiDependencyCaveat } from '../data/marketSignals'
 
 /* ------------------------------------------------------------------ */
 /* helpers                                                             */
@@ -783,6 +784,9 @@ export default function Dashboard() {
                 <p className="mt-1 text-sm text-slate-400">
                   of QQQ&apos;s daily move is explained by the AI build-out complex
                 </p>
+                {aiDependencyCaveat(aiDep) && (
+                  <p className="mt-1 text-xs text-amber-300/80">{aiDependencyCaveat(aiDep)}</p>
+                )}
                 <div className="mt-3 h-24">
                   <ResponsiveContainer width="100%" height="100%">
                     <AreaChart data={aiWindowTrend} margin={{ top: 4, right: 4, left: 0, bottom: 0 }}>

@@ -285,6 +285,19 @@ export type AIDependency = {
   themes: AIDependencyTheme[]
   windows?: AIDependencyWindow[]
   headline: string
+  /** basket members Yahoo had no close for today, left out of today's reading */
+  dropped_members?: string[]
+  /** "saved" = rebuilt from the end-of-day readings while the provider is down */
+  source?: 'saved'
+}
+
+/** One-line caveat for a reduced or saved AI-dependency reading, else null. */
+export function aiDependencyCaveat(dep: AIDependency | null | undefined): string | null {
+  if (!dep || dep.status !== 'ok') return null
+  const dropped = dep.dropped_members ?? []
+  if (dropped.length) return `Today's reading excludes ${dropped.join(', ')} (no price data).`
+  if (dep.source === 'saved') return `Live data unavailable — showing saved readings to ${dep.asof}.`
+  return null
 }
 
 export type AIConcentration = {

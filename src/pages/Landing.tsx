@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { useAuthStore } from '../store/useAuthStore'
 import { fetchAIDependency } from '../services/marketApi'
-import type { AIDependency } from '../data/marketSignals'
+import { aiDependencyCaveat, type AIDependency } from '../data/marketSignals'
 
 const features = [
   {
@@ -188,6 +188,9 @@ export default function Landing() {
                     {depChange >= 0 ? '▲' : '▼'} {Math.abs(depChange)} pts / mo
                   </span>
                 </div>
+                {aiDependencyCaveat(aiDep) && (
+                  <p className="mt-2 text-xs text-amber-300/80">{aiDependencyCaveat(aiDep)}</p>
+                )}
                 <div className="mt-5 space-y-2">
                   {depThemes.map((t) => (
                     <div key={t.key}>

@@ -1,4 +1,19 @@
 import { describe, it, expect } from 'vitest'
+import { aiDependencyCaveat, type AIDependency } from '../marketSignals'
+
+describe('aiDependencyCaveat', () => {
+  const ok = { status: 'ok', asof: '2026-11-30' } as unknown as AIDependency
+  it('is null for a normal full-basket reading', () => {
+    expect(aiDependencyCaveat(ok)).toBeNull()
+    expect(aiDependencyCaveat(null)).toBeNull()
+  })
+  it('names the members left out of a reduced reading', () => {
+    expect(aiDependencyCaveat({ ...ok, dropped_members: ['AIPO'] })).toMatch(/excludes AIPO/)
+  })
+  it('flags readings rebuilt from saved end-of-day values', () => {
+    expect(aiDependencyCaveat({ ...ok, source: 'saved' })).toMatch(/saved readings to 2026-11-30/)
+  })
+})
 import { deriveStabilityBadge, deriveHitRate, type PredictionPayload } from '../marketSignals'
 
 function makePrediction(overrides: Partial<PredictionPayload> = {}): PredictionPayload {

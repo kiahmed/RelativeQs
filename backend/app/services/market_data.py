@@ -85,6 +85,7 @@ class MarketDataService:
         self._ai_lost_streak: int = 0
         self._ai_lost_last: set = set()
         self._ai_hist_degraded: bool = False
+        self._ai_dropped: set = set()         # members left out today, if degraded
         # Per-timeframe lead/lag streak state {tf: {symbol, lag_minutes, count,
         # confirmed, window_end}} — promotes a lead only after it recurs on N
         # consecutive new bars (see LEAD_LAG_STREAK_MIN).
@@ -606,7 +607,7 @@ class MarketDataService:
         got = await self._ai_daily_closes(engine.all_symbols(), engine.target)
         if got is None:
             self._ai_fails += 1
-            self._ai_retry_after = now + min(300 * 2 ** (self._ai_fails - 1), refresh)
+            self._ai_retry_after = now + min(300 * 2 ** min(self._ai_fails - 1, 8), refresh)
             # Yahoo failed: serve the last good value, else the saved daily
             # readings (Supabase daily_trends; looked up at most once per
             # refresh interval), else "warming up".
@@ -620,6 +621,9 @@ class MarketDataService:
         self._ai_fails, self._ai_retry_after = 0, 0.0
         closes, today_complete = got
         result = engine.compute(closes)
+        if self._ai_hist_degraded and result.get("status") == "ok":
+            # say so: a reduced basket must not be presented as the full one
+            result["dropped_members"] = sorted(self._ai_dropped)
         if result.get("status") != "ok" and self._ai_dep_cache is not None \
                 and self._ai_dep_cache.get("status") == "ok":
             # never replace a good reading with a degraded compute
@@ -695,6 +699,7 @@ class MarketDataService:
                 self._ai_lost_streak, self._ai_lost_last = 0, set()
                 self._ai_hist, self._ai_hist_day = hist, today
                 self._ai_hist_degraded = bool(lost)
+                self._ai_dropped = set(lost)
                 logger.info("[AIDEP] daily history refreshed: %d days before %s", len(hist), today)
             else:
                 recent = await asyncio.to_thread(
