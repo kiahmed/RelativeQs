@@ -38,6 +38,17 @@ import { WS_URL } from '../config'
 const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(max, value))
 
 /**
+ * When the data was PRODUCED, in ms — the payload's own timestamp (the backend
+ * sends epoch seconds; the mock fallback sends ms), else now. The backend can
+ * serve a cached payload up to ~10 min old while Yahoo is slow, so "Updated"
+ * must reflect the data, not when the browser happened to receive it.
+ */
+export function payloadTime(ts?: number | null): number {
+  if (typeof ts !== 'number' || !Number.isFinite(ts) || ts <= 0) return Date.now()
+  return ts < 1e12 ? ts * 1000 : ts
+}
+
+/**
  * Transform backend signals format { "XLK_mom": 0.05, ... } 
  * into ETFSignal[] for frontend display
  */
@@ -215,7 +226,10 @@ export const useMarketStore = create<MarketState>((set) => {
         anyGlobal.__pf_ws_client = createBackendClient(wsUrl)
         anyGlobal.__pf_ws_client.onSnapshot((payload: MarketSnapshot) => {
           try {
-            set((state) => ({ ...buildState(payload, state.prediction), lastUpdated: Date.now() }))
+            set((state) => ({
+              ...buildState(payload, state.prediction),
+              lastUpdated: payloadTime(payload?.timestamp),
+            }))
           } catch (e) {
             console.error('Failed to apply snapshot', e)
           }
@@ -261,7 +275,7 @@ export const useMarketStore = create<MarketState>((set) => {
           ...buildState({ ...snapshot, qqqScore: qqqScore ?? undefined }, prediction),
           // keep the last good rotation if this fetch failed (endpoint may not exist yet)
           ...(rotation ? { rotation } : {}),
-          lastUpdated: Date.now(),
+          lastUpdated: payloadTime(snapshot?.timestamp),
         })
       } finally {
         if (!silent) set({ loading: false })
