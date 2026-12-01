@@ -32,7 +32,6 @@ uvicorn backend.main:app --reload --port 8000
 Notes
 - CORS is configured to allow the frontend at http://localhost:5173. Change as needed in `backend/main.py`.
 - Market adapters: `mock` adapter provides synthetic signals. Replace with a real adapter (Alpaca, Polygon, Finnhub, etc.) inside `backend/app/services/market_data.py`.
-- Redis is optional; the current scaffold uses an in-memory broadcaster for websockets.
 
 - A secondary provider is now available using free Yahoo Finance price data via `DATA_PROVIDER=yahoo`.
 
@@ -47,7 +46,6 @@ Configuration
 - Copy `.env.example` to `.env` and set your provider and keys:
   - `DATA_PROVIDER` = `mock`, `yahoo`, `alphavantage`, `twelvedata`, `polygon`, `alpaca`, or `finnhub`
   - `ALPHAVANTAGE_KEY`, `TWELVEDATA_KEY`, `POLYGON_KEY`, `ALPACA_KEY`, `ALPACA_SECRET`, `FINNHUB_KEY`
-  - `REDIS_URL` to enable Redis publish/persist behavior
   - `NORMALIZE_SIGNALS=true` to make the `/api/score` route normalize signals by default
 - The backend reads these values through `backend/app/config.py` and uses them inside market adapters and scoring logic.
 

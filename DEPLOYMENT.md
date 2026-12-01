@@ -9,8 +9,8 @@ How to stand up RelativeQs from scratch, and how to deploy it.
 | Connector (cloudflared) | a local Docker container | — (outbound only) |
 | Auth + Postgres (incl. the once-a-day captures) | Supabase Cloud | — |
 
-The day's bars and the latest payloads live in the backend's memory; no Redis
-is needed.
+The day's bars and the latest payloads live in the backend's memory; there is
+no external cache.
 
 The backend is **not** hosted in the cloud. It runs on your machine and is
 published on a permanent HTTPS hostname by a Cloudflare *named* tunnel. The
@@ -60,9 +60,8 @@ idempotent (re-running adopts the existing tunnel and re-applies ingress).
 
 `_poll_and_broadcast` runs forever: it fetches market data, keeps the current
 trading day's 1-minute bars (pre-market through after-hours) in memory, and
-pushes updates over websockets. Nothing intraday is kept across days, and by
-default nothing is written to Redis (`REDIS_URL` may be unset). Only the
-AI-dependency index carries across days, and it is computed from the
+pushes updates over websockets. Nothing intraday is kept across days. Only
+the AI-dependency index carries across days, and it is computed from the
 provider's daily bars.
 
 **Run only one backend at a time.** Two pollers would each hit Yahoo and
@@ -75,7 +74,7 @@ write the same once-a-day Supabase captures.
 - `vercel` CLI, logged in (`vercel login`)
 - A Supabase project
 - A Cloudflare account holding the DNS zone you'll publish under, plus an API
-  token (see [§4](#4-tunnel-env-deployenv))
+  token (see [§3](#3-tunnel-env-deployenv))
 
 ## 1. Clone and configure
 
@@ -112,14 +111,7 @@ All four copies are gitignored. They have distinct jobs:
 4. Legacy HS256 projects also need **JWT Secret** → `SUPABASE_JWT_SECRET`.
    Projects using asymmetric keys are verified via JWKS automatically.
 
-## 3. Redis — not needed
-
-The backend keeps the current trading day's bars and the latest payloads in
-memory and rebuilds the day from the provider after a restart. Leave
-`REDIS_URL` unset. (The cache can still persist chosen key prefixes to a Redis
-via `REDIS_PERSIST_PREFIXES`, but nothing uses that by default.)
-
-## 4. Tunnel env (`deploy/.env`)
+## 3. Tunnel env (`deploy/.env`)
 
 ```env
 CF_API_TOKEN=...          # Account → Cloudflare Tunnel → Edit
@@ -146,7 +138,7 @@ then prints the CNAME for you to add by hand. See
 (`relativeq-backend`) and its in-container port (`8000`), not the published
 host port.
 
-## 5. Create the tunnel
+## 4. Create the tunnel
 
 ```bash
 make tunnel-create
@@ -175,7 +167,7 @@ The record *must* be proxied (orange cloud) — a DNS-only record won't route
 through the tunnel. Until it exists the hostname will not resolve and
 `make tunnel-status` reports a non-200 health probe.
 
-## 6. Backend env (`backend/.env`)
+## 5. Backend env (`backend/.env`)
 
 Required:
 
@@ -196,7 +188,7 @@ Optional: `STRIPE_*` (billing), `RESEND_API_KEY` / `ALERT_FROM_EMAIL` (alerts).
 See `backend/.env.example` for the full annotated list, including poll cadence,
 per-provider rate limits and the AI-capex basket.
 
-## 7. Start the stack
+## 6. Start the stack
 
 ```bash
 make be-up      # builds and starts relativeq-backend + relqs-cloudflared
@@ -215,7 +207,7 @@ make tunnel-status
 The backend port is bound to `127.0.0.1:8001` deliberately — the tunnel reaches
 it over the compose network, so it never needs to listen on a public interface.
 
-## 8. Frontend
+## 7. Frontend
 
 Local development:
 
@@ -262,7 +254,7 @@ Only the **anon** Supabase key belongs here; it ships to the browser. Never the
 doesn't detect the FastAPI app and try to make this a multi-service deploy.
 `vercel.json` rewrites all paths to `/index.html` for client-side routing.
 
-## 9. Day-to-day operations
+## 8. Day-to-day operations
 
 ```bash
 make be-up        # (re)build and start the stack
@@ -278,7 +270,6 @@ make tunnel-delete   # tear the tunnel down
 
 make deploy-fe    # rebuild + ship the frontend
 make fe-test      # frontend tests
-make clear-cache  # clear the Redis market-data cache (prompts)
 make prune        # clean up this project's docker leftovers
 make help         # list every target
 ```

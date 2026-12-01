@@ -17,7 +17,7 @@ services:
     ports:
       - "127.0.0.1:8001:8000"
     # Runtime config. The day's bars and latest payloads live in process
-    # memory; nothing is written to Redis by default, so REDIS_URL is optional.
+    # memory; there is no external cache.
     # This backend is a SINGLETON poller: run ONE at a time.
     env_file:
       - .env

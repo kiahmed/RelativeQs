@@ -97,9 +97,6 @@ vercel-check: ## Verify Vercel login / token
 	@vercel whoami && echo "OK: logged in to Vercel" || echo "FAIL: run 'vercel login' or export VERCEL_TOKEN"
 
 ## Utilities
-clear-cache: ## Clear Redis market-data cache (prompts for confirmation)
-	./dev-utils/clear-redis-cache.sh $(ARGS)
-
 quotes: ## Fetch live quotes, e.g. make quotes ARGS="QQQ SMH XLK"
 	./dev-utils/fetch-quotes.py $(ARGS)
 
@@ -117,4 +114,4 @@ prune: ## Remove THIS project's exited containers, dangling images & old build c
         fe-install fe-dev fe-build fe-preview fe-test dev down \
         tunnel-create tunnel-status tunnel-delete \
         deploy deploy-fe deploy-dry vercel-check \
-        clear-cache quotes prune
+        quotes prune

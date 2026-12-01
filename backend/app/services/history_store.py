@@ -14,7 +14,7 @@ day and drops the old one.
 
 Storage is process memory. The backend is a single always-on process, and after
 a restart the next intraday fetch (which covers the whole day) rebuilds it.
-Nothing is written to Redis.
+Nothing is persisted.
 """
 
 import logging

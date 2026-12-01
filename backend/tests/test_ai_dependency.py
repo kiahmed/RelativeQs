@@ -1,6 +1,6 @@
 """Tests for the AI-capex dependency engine.
 
-All offline: synthetic daily-close data only, no network, no real Redis.
+All offline: synthetic daily-close data only, no network.
 """
 import numpy as np
 import pandas as pd

@@ -1,6 +1,6 @@
 """Tests for the hit-rate / continuation-probability engine (design section 7).
 
-All offline: synthetic multi-session data only, no network, no real Redis.
+All offline: synthetic multi-session data only, no network.
 Critical contract checks: the AUTO horizon equals the measured leader lag, and
 by_horizon carries the configured fixed horizons (str keys).
 """

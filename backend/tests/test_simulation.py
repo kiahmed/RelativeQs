@@ -1,7 +1,7 @@
 """Acceptance test: incremental session simulation through the full stack.
 
 Feeds a synthetic 240-bar session in 30-bar chunks (simulated poll cycles)
-through the in-memory IntradayHistoryStore (NO Redis, NO network) and the
+through the in-memory IntradayHistoryStore (NO network) and the
 three engines (lead/lag -> score -> projection), exactly like the live poll loop.
 
 Asserts the contract acceptance criteria:

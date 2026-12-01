@@ -43,7 +43,7 @@ measuring, from live market data:
 - *Honest about what can't be seen.* Rotation is an inference from relative
   return and dollar-volume (real fund flows settle end-of-day), and says
   "unaccounted" when nothing in the universe explains a move.
-- *Singleton poller.* One backend instance owns the Redis keys (see §3.3).
+- *Singleton poller.* One backend instance holds the day's state in memory (see §3.3).
 
 **Out of scope:** order execution, personalised advice, anything that needs
 account data, a hosted multi-tenant backend (the backend runs on one local
@@ -95,7 +95,6 @@ Contact, `/dashboard` and `/account` (login-gated), `/billing/success`.
                   │
         relqs-cloudflared  ──▶  relativeq-backend (FastAPI + poll loop)
                                    │  127.0.0.1:8001 -> 8000 (debug only)
-                                   ├──▶ Upstash Redis   (latest payloads, bar history)
                                    ├──▶ Yahoo Finance   (market data; other providers pluggable)
                                    ├──▶ Supabase        (JWT verify, profiles/plan)
                                    └──▶ Stripe / Resend (optional)
@@ -116,7 +115,7 @@ Deployment details, tunnel creation and the singleton rule are in
    hit-rate → correlation regime → breadth → AI dependency),
 4. computes **rotation** (live session),
 5. kicks off a de-duplicated background **pre-market board** refresh,
-6. writes the four payloads to Redis and **broadcasts** them to websocket clients,
+6. caches the four payloads in memory and **broadcasts** them to websocket clients,
 7. after 16:00 ET on weekdays, settles that day's **rotation backtest** once,
 8. checks for a **breadth-shift alert**.
 
@@ -124,12 +123,10 @@ One failed cycle is logged and skipped; it does not stop the loop.
 
 ### 3.3 State and caching
 
-The backend is one process, so `RedisCache` is a **two-tier cache**
-(`app/services/cache.py`): everything lives in process memory with its TTL, and
-by default **nothing** is written to Redis (`REDIS_PERSIST_PREFIXES` is empty).
-Earlier designs rewrote every payload, and later a 7-day bar history, to Redis
-and used up a managed free plan (Upstash: 500K commands and 10 GB bandwidth
-per month).
+The backend is one process, so `MemoryCache` (`app/services/cache.py`) is a
+plain in-process TTL cache shared by the poll loop and the API. There is no
+external cache: earlier designs kept payloads, and later a 7-day bar history,
+in Upstash Redis and used up its free plan; Redis was removed on 2026-11-30.
 
 **Only the AI-dependency read carries across days.** All intraday state (1m
 bars, lead/lag, stability, hit-rate, decoupling) covers the current trading
@@ -147,18 +144,6 @@ next pre-market starts.
 | In-process AI-dependency cache | Daily-bar index | memory | `AI_DEPENDENCY_REFRESH_SECONDS` (3600 s) |
 | SQLite `rotation.db` | One settled rotation backtest per date | container disk (lost on rebuild) | until rebuild |
 | Supabase `overnight_movers_stats`, `daily_highlights` (view `daily_picture`) | The morning's movers and the day's key takeaways (§3.5) | Postgres | permanent |
-
-Redis rules:
-
-- **Default: no Redis traffic.** `REDIS_URL` can be left unset.
-- **Opt-in** (`REDIS_PERSIST_PREFIXES=snapshot:,…`): writes to a matching key
-  are throttled to one per key per `REDIS_FLUSH_SECONDS` (300 s) and flushed on
-  shutdown; reads hit Redis at most once per hour per key (a miss is remembered
-  for 5 min), then come from memory. Before opting in, check the payload size ×
-  write rate against the plan's bandwidth.
-- **Redis is best-effort.** Down, over quota, or a malformed `REDIS_URL` → the app
-  runs memory-only; nothing raises.
-- Nothing permanent lives in Redis; the permanent history is in Supabase.
 
 **Singleton rule:** run exactly one backend. The poll loop and the API share
 the process memory that holds the day's bars and the latest payloads.
@@ -265,10 +250,10 @@ unless noted. Responses are JSON.
 | Method + path | Returns | Source / freshness | Access |
 |---|---|---|---|
 | `GET /api/health` | `{"status":"ok"}` | live | **Open** |
-| `GET /api/snapshot` | `timestamp`, `signals{}`, `flow_series[]` | Redis, ≤ one poll old | Token |
-| `GET /api/qqq-score?interval=1d&period=2y` | long-horizon score: `direction`, `probability`, `fragility`, momentum groups, `lead_lag`, `recent_qqq` | Redis for the default params; computed on demand otherwise | Token |
-| `GET /api/prediction` | full intraday payload: `status`, `bars_used`, `universe`, `target`, `lead_lag`, `lead_lag_tf`, `score`, `projection`, `attribution`, `confirmation`, `correlation_regime`, `stability`, `hit_rate`, `breadth`, `ai_dependency` | Redis, ≤ one poll old | Token |
-| `GET /api/rotation` | rotation flow payload (`session`, `windows`, `asof`, per-window verdicts) | Redis, ≤ one poll old | Token |
+| `GET /api/snapshot` | `timestamp`, `signals{}`, `flow_series[]` | memory, ≤ one poll old | Token |
+| `GET /api/qqq-score?interval=1d&period=2y` | long-horizon score: `direction`, `probability`, `fragility`, momentum groups, `lead_lag`, `recent_qqq` | memory for the default params; computed on demand otherwise | Token |
+| `GET /api/prediction` | full intraday payload: `status`, `bars_used`, `universe`, `target`, `lead_lag`, `lead_lag_tf`, `score`, `projection`, `attribution`, `confirmation`, `correlation_regime`, `stability`, `hit_rate`, `breadth`, `ai_dependency` | memory, ≤ one poll old | Token |
+| `GET /api/rotation` | rotation flow payload (`session`, `windows`, `asof`, per-window verdicts) | memory, ≤ one poll old | Token |
 | `GET /api/rotation/history?limit=30` | `{"history":[…]}` settled daily backtests | SQLite | Token |
 | `GET /api/premarket` | `status`, `asof`, `phase`, `minutes_to_open`, `tape{nq,es,asia,europe,breadth_up,cap_breadth_up}`, `open_lean{dir,hist_hit,basis}`, `movers[]` | in-process cache, ≤ 15 min | Token |
 | `GET /api/ai-dependency` | `status`, `dependency_now`, `change`, `change_lookback_days`, `themes[]`, `headline`, history | memory only — the poll loop's copy; never fetches upstream (a cold cache returns `status: warming_up`) | **Open** (landing-page teaser; `Cache-Control: public, max-age=300` when ready) |

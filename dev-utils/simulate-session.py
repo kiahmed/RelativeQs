@@ -7,7 +7,7 @@ after-hours) in 30-bar chunks (simulated poll cycles) through the in-memory
 IntradayHistoryStore and all the engines, printing a per-chunk table. Like the
 live backend, nothing from earlier days is used.
 
-NO network calls. NO Redis. Purely offline / synthetic.
+NO network calls. Purely offline / synthetic.
 
 Usage:
     python3 dev-utils/simulate-session.py

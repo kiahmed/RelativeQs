@@ -1,52 +1,22 @@
 """
-Two-tier cache: an in-process store for everything, Redis only for keys you
-opt in to persisting.
+In-process TTL cache.
 
-Why: the backend is ONE process (the poll loop and the API share it), so the
-latest snapshot / score / prediction / rotation payloads and the price cache
-never needed to live in Redis — keeping them there cost thousands of commands
-and ~GB of traffic a day and blew through a managed plan's quota (Upstash free
-tier: 500K commands + 10 GB bandwidth per month). The intraday bar history is
-not a cache key at all: ``IntradayHistoryStore`` holds the current trading day
-in memory and drops it when the next day starts.
+The backend is ONE process (the poll loop and the API share it), so the latest
+snapshot / score / prediction / rotation payloads and the price cache live in
+memory. There is no external store. The intraday bar history is not a cache key
+at all: ``IntradayHistoryStore`` holds the current trading day in memory.
 
-Policy
-  * Every key is held in memory (JSON text, so callers still get a fresh copy
-    on each ``get``) with its TTL.
-  * Only keys starting with ``REDIS_PERSIST_PREFIXES`` are also written to
-    Redis. The default is empty: nothing is written and Redis is never
-    touched. Opted-in writes are throttled to one per key per
-    ``REDIS_FLUSH_SECONDS`` (default 300 s); ``flush_dirty()`` pushes the
-    remainder on shutdown.
-  * A persisted key is read from Redis at most once per hour (and a missing
-    key is remembered for 5 minutes), then served from memory.
-  * Redis is best-effort: if it is down or over quota, the in-memory tier keeps
-    working and nothing raises.
+Values are stored as JSON text, so every ``get`` returns a fresh copy that
+callers may mutate freely. The store is process-wide: every ``MemoryCache()``
+instance (the API, the poll loop, the market-data service) shares it.
 """
 
-import asyncio
 import json
 import logging
-import os
 import time
-from typing import Dict, Optional, Tuple
+from typing import Dict, Tuple
 
 logger = logging.getLogger(__name__)
-try:
-    import redis.asyncio as redis
-except Exception:
-    redis = None
-
-REDIS_URL = os.getenv("REDIS_URL", "redis://127.0.0.1:6379/0")
-# Comma-separated key prefixes that are also persisted to Redis.
-REDIS_PERSIST_PREFIXES: Tuple[str, ...] = tuple(
-    p.strip() for p in os.getenv("REDIS_PERSIST_PREFIXES", "").split(",") if p.strip()
-)
-# Minimum seconds between Redis writes of the same key.
-REDIS_FLUSH_SECONDS: float = float(os.getenv("REDIS_FLUSH_SECONDS", "300"))
-
-_LOADED_TTL = 3600.0   # how long a value read from Redis stays in memory
-_MISS_TTL = 300.0      # how long "not in Redis" is remembered
 
 # Keys the background poll loop writes the freshest payloads to and that the
 # API reads back, so requests are served from memory without refetching.
@@ -67,130 +37,31 @@ def _json_encoder(obj):
     return str(obj)
 
 
-def _safe_err(exc: BaseException) -> str:
-    """A log-safe description of a Redis error: the exception class plus a fixed
-    hint — never the exception text, which redis-py fills with the server's
-    host:port (a private endpoint) and could carry other connection details."""
-    name = exc.__class__.__name__
-    text = str(exc).lower()
-    if "limit" in text and any(w in text for w in ("max", "plan", "quota", "exceed", "reached")):
-        hint = "Redis quota / plan limit exceeded"
-    elif "timeout" in name.lower() or "timed out" in text:
-        hint = "timeout"
-    elif "connection" in name.lower() or "connection" in text:
-        hint = "connection problem"
-    else:
-        hint = ""
-    return f"{name} ({hint})" if hint else name
-
-
-class RedisCache:
-    # Process-wide state, shared by every RedisCache() instance (the API, the poll
-    # loop, the history store and the market-data service each create their own).
-    _local: Dict[str, Tuple[float, Optional[str]]] = {}   # key -> (expires_at, json|None)
-    _dirty: Dict[str, int] = {}                           # key -> ttl seconds, not yet in Redis
-    _last_flush: Dict[str, float] = {}                    # key -> monotonic time of last write
-    _url_error_logged: bool = False
-
-    def __init__(self, url: Optional[str] = None):
-        self.url = url or REDIS_URL
-        self._client = None
-
-    @staticmethod
-    def _persists(key: str) -> bool:
-        return key.startswith(REDIS_PERSIST_PREFIXES) if REDIS_PERSIST_PREFIXES else False
-
-    async def client(self):
-        if redis is None:
-            return None
-        if self._client is None:
-            try:
-                self._client = redis.from_url(self.url)
-            except Exception as exc:
-                # a malformed REDIS_URL (e.g. a pasted `redis-cli ...` command) must
-                # degrade to memory-only, not 500 every request
-                if not RedisCache._url_error_logged:
-                    logger.error("[CACHE] invalid REDIS_URL (%s) — running memory-only. "
-                                 "Use rediss://default:<password>@<host>:6379", _safe_err(exc))
-                    RedisCache._url_error_logged = True
-                return None
-        return self._client
+class MemoryCache:
+    _local: Dict[str, Tuple[float, str]] = {}   # key -> (expires_at monotonic, json)
 
     @staticmethod
     def _decode(v):
-        if v is None:
-            return None
-        if isinstance(v, bytes):
-            v = v.decode("utf-8", errors="ignore")
         try:
             return json.loads(v)
         except Exception:
             return v
 
     async def get(self, key: str):
-        now = time.monotonic()
         entry = self._local.get(key)
-        if entry and entry[0] > now:
-            return self._decode(entry[1])
-        if not self._persists(key):
+        if entry is None:
+            return None
+        if entry[0] <= time.monotonic():
             self._local.pop(key, None)
             return None
-
-        # persisted key, not (or no longer) in memory: one Redis read, then memoise
-        c = await self.client()
-        if c is None:
-            return None
-        try:
-            v = await c.get(key)
-        except Exception as exc:
-            logger.warning("[CACHE] get failed for key %s: %s", key, _safe_err(exc))
-            self._local[key] = (now + _MISS_TTL, None)
-            return None
-        if isinstance(v, bytes):
-            v = v.decode("utf-8", errors="ignore")
-        if v is None:
-            self._local[key] = (now + _MISS_TTL, None)
-            return None
-        self._local[key] = (now + _LOADED_TTL, v)
-        return self._decode(v)
+        return self._decode(entry[1])
 
     async def set(self, key: str, value, expire: int = 60):
-        # the cache is best-effort: a serialization or Redis error must never
-        # bubble up and turn a working request into a 500.
+        # best-effort: a value that can't be serialized must never turn a
+        # working request into a 500.
         try:
             val = json.dumps(value, default=_json_encoder)
         except Exception as exc:
-            logger.warning("[CACHE] set failed for key %s: %s", key, _safe_err(exc))
+            logger.warning("[CACHE] set failed for key %s: %s", key, exc.__class__.__name__)
             return
-        now = time.monotonic()
-        self._local[key] = (now + max(float(expire), 1.0), val)
-        if not self._persists(key):
-            return
-        if now - self._last_flush.get(key, -1e9) >= REDIS_FLUSH_SECONDS:
-            await self._write(key, val, int(expire))
-        else:
-            self._dirty[key] = int(expire)
-
-    async def _write(self, key: str, val: str, expire: int) -> None:
-        self._last_flush[key] = time.monotonic()   # throttles retries after a failure too
-        c = await self.client()
-        if c is None:
-            return
-        try:
-            await c.set(key, val, ex=max(expire, 1))
-            self._dirty.pop(key, None)
-        except Exception as exc:
-            self._dirty[key] = expire
-            logger.warning("[CACHE] set failed for key %s: %s", key, _safe_err(exc))
-
-    @classmethod
-    async def flush_dirty(cls) -> int:
-        """Write every persisted key that has unsaved changes (call on shutdown)."""
-        n = 0
-        inst = cls()
-        for key, expire in list(cls._dirty.items()):
-            entry = cls._local.get(key)
-            if entry and entry[1] is not None:
-                await inst._write(key, entry[1], expire)
-                n += 1
-        return n
+        self._local[key] = (time.monotonic() + max(float(expire), 1.0), val)

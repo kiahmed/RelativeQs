@@ -88,14 +88,6 @@ async def shutdown_event():
     task = getattr(app.state, "_market_task", None)
     if task:
         task.cancel()
-    # push any opted-in key (REDIS_PERSIST_PREFIXES) still waiting for its
-    # throttled Redis write; a no-op by default
-    try:
-        from app.services.cache import RedisCache
-        n = await RedisCache.flush_dirty()
-        logger.info("[CACHE] flushed %d unsaved key(s) to Redis on shutdown", n)
-    except Exception:
-        logger.exception("[CACHE] shutdown flush failed")
 
 
 def _market_closed_et(now_utc):
@@ -130,12 +122,12 @@ async def _poll_and_broadcast():
     from datetime import datetime, timezone
     from zoneinfo import ZoneInfo
     from app.services.cache import (
-        RedisCache, SNAPSHOT_KEY, QQQ_SCORE_KEY, PREDICTION_KEY, ROTATION_KEY,
+        MemoryCache, SNAPSHOT_KEY, QQQ_SCORE_KEY, PREDICTION_KEY, ROTATION_KEY,
     )
     from app.services.history_store import IntradayHistoryStore
     from app.services.rotation_store import RotationStore
 
-    cache = RedisCache()
+    cache = MemoryCache()
     rotation_store = RotationStore()
     # Guard so the after-hours finalize writes at most once per calendar date
     # per process (the loop keeps spinning every poll interval after the close).
@@ -157,7 +149,7 @@ async def _poll_and_broadcast():
         # One failed cycle must not kill the loop — log it and try again next tick.
         try:
             # use_cache=False: the poll interval is the throttle, so each cycle
-            # pulls genuinely fresh data and writes it to Redis for the API/UI.
+            # pulls genuinely fresh data and caches it for the API/UI.
             snapshot = await market.fetch_snapshot(use_cache=False)
             qqq_score = await market.fetch_qqq_score()
             # The score is computed from daily bars, so its "price" is pinned to
@@ -191,7 +183,7 @@ async def _poll_and_broadcast():
             except Exception:
                 logger.exception("[POLL] failed to backfill qqq_score from prediction")
 
-            # publish the freshest payloads to Redis — this is the process that
+            # cache the freshest payloads — this is the process that
             # keeps the cache the frontend reads continuously up to date.
             await cache.set(SNAPSHOT_KEY, snapshot, expire=cache_ttl)
             await cache.set(QQQ_SCORE_KEY, qqq_score, expire=cache_ttl)

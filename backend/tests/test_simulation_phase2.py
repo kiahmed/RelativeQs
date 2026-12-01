@@ -19,7 +19,7 @@ Assertions (one per feature):
   #4 Hit-rate           : status "ok", hit_rate > baseline, edge > 0, and the
                           AUTO horizon == the planted lead.
 
-Everything is offline: synthetic data only. NO network, NO Redis. Run with
+Everything is offline: synthetic data only. NO network. Run with
 output:
 
     python3 -m pytest tests/test_simulation_phase2.py -q -s

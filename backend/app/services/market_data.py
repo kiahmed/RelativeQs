@@ -175,8 +175,8 @@ class MarketDataService:
         period, interval = "5d", "1m"
 
         try:
-            from app.services.cache import RedisCache
-            cache = RedisCache()
+            from app.services.cache import MemoryCache
+            cache = MemoryCache()
         except Exception:
             cache = None
 
@@ -354,7 +354,7 @@ class MarketDataService:
         }
         logger.info("[SNAPSHOT] Generated snapshot with %d signals, timestamp=%d", len(signals), snapshot["timestamp"])
 
-        # Persisting the snapshot to Redis is owned by the background poll loop
+        # Caching the snapshot is owned by the background poll loop
         # (it writes SNAPSHOT_KEY each cycle), so the computation stays pure here.
         return snapshot
 

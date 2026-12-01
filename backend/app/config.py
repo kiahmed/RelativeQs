@@ -83,9 +83,6 @@ class Settings:
     ALPACA_SECRET: Optional[str] = os.getenv("ALPACA_SECRET")
     FINNHUB_KEY: Optional[str] = os.getenv("FINNHUB_KEY")
 
-    # Redis
-    REDIS_URL: Optional[str] = os.getenv("REDIS_URL")
-
     # Scoring behavior
     NORMALIZE_SIGNALS: bool = os.getenv("NORMALIZE_SIGNALS", "false").lower() in ("1", "true", "yes")
 
