@@ -315,7 +315,10 @@ Pruner = Callable[..., Awaitable[Tuple[bool, str]]]
 # "retry" (data not ready yet), or "skip" (nothing to save today, e.g. a
 # market holiday). Register new daily trends in TRENDS; each gets its own
 # retention setting and lands in daily_trends under its metric name.
-TrendResult = Any  # Tuple[Optional[float], Dict[str, Any]] | "retry" | "skip"
+# "wait" = no data for today yet that may still arrive (e.g. today's daily bar
+# not published): retried like "retry", but if the window closes it ends as
+# "skipped" (a holiday) rather than an error.
+TrendResult = Any  # Tuple[Optional[float], Dict[str, Any]] | "retry" | "wait" | "skip"
 
 
 async def ai_dependency_trend(market, trade_date: date) -> TrendResult:
@@ -327,10 +330,11 @@ async def ai_dependency_trend(market, trade_date: date) -> TrendResult:
     if not ai or ai.get("status") != "ok" or ai.get("source") == "saved":
         return "retry"
     if ai.get("asof") != trade_date.isoformat():
-        # fresh compute, but no daily bar for today: a market holiday
-        logger.info("[CAPTURE] eod: ai_dependency asof %s is not %s — skipping",
+        # fresh compute, but no daily bar for today: a holiday, or Yahoo late
+        # publishing it. Keep trying until the window closes, then skip.
+        logger.info("[CAPTURE] eod: ai_dependency asof %s is not %s — waiting for today's bar",
                     ai.get("asof"), trade_date)
-        return "skip"
+        return "wait"
     detail = {k: ai.get(k) for k in (
         "change", "change_lookback_days", "window_days", "themes", "windows", "headline")}
     return _num(ai.get("dependency_now")), detail
@@ -431,18 +435,23 @@ class DailyCapture:
             outcome = "retry"
         finally:
             self._inflight.discard(key)
-        if outcome == "retry":
+        if outcome in ("retry", "wait"):
             self._next_try[key] = _time.monotonic() + RETRY_AFTER_SECONDS
-            self._maybe_give_up(job, key, now_utc)
+            self._maybe_give_up(job, key, now_utc, waiting=(outcome == "wait"))
         else:
             self._state[key] = outcome
 
-    def _maybe_give_up(self, job: str, key: str, now_utc: datetime) -> None:
+    def _maybe_give_up(self, job: str, key: str, now_utc: datetime,
+                       waiting: bool = False) -> None:
         start, grace = self._windows()[job]
         deadline = datetime.combine(now_utc.astimezone(ET).date(), start, tzinfo=ET) + grace
         if now_utc.astimezone(ET) + timedelta(seconds=RETRY_AFTER_SECONDS) > deadline:
-            logger.error("[CAPTURE] %s: window closed without a successful write for %s", job, key)
-            self._state[key] = "gave_up"
+            if waiting:
+                logger.info("[CAPTURE] %s: no data for today by window close — skipped %s", job, key)
+                self._state[key] = "skipped"
+            else:
+                logger.error("[CAPTURE] %s: window closed without a successful write for %s", job, key)
+                self._state[key] = "gave_up"
 
     # -- jobs ---------------------------------------------------------------
     async def _capture_movers(self, trade_date: date, now_utc: datetime) -> str:
@@ -493,7 +502,7 @@ class DailyCapture:
 
     async def _capture_trends(self, trade_date: date, now_utc: datetime) -> str:
         """End of day: save every registered trend's settled reading."""
-        rows, pending = [], []
+        rows, pending, waiting = [], [], []
         for spec in self.trends:
             metric = spec["metric"]
             try:
@@ -503,6 +512,8 @@ class DailyCapture:
                 res = "retry"
             if res == "retry":
                 pending.append(metric)
+            elif res == "wait":
+                waiting.append(metric)
             elif res != "skip":
                 value, detail = res
                 rows.append(_clean({
@@ -524,6 +535,8 @@ class DailyCapture:
         if pending:
             logger.warning("[CAPTURE] eod: not ready yet: %s", ", ".join(pending))
             return "retry"   # re-saving the ready rows next try is an idempotent upsert
+        if waiting:
+            return "wait"
         return "done" if rows else "skipped"
 
     async def _prune(self, table: str, before: Optional[date],

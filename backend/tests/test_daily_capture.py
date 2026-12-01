@@ -239,10 +239,24 @@ def test_eod_saves_settled_ai_reading_and_prunes_that_metric(monkeypatch):
     assert cap._state[f"{TD}:eod"] == "done"
 
 
-def test_eod_holiday_is_skipped_not_filed_under_today():
+def test_eod_missing_todays_bar_keeps_trying_inside_the_window():
+    # Yahoo late publishing today's bar (or a holiday): never filed under today,
+    # and not a final skip while the 20:00-21:00 window is still open
     cap, calls = make(now=et(20, 0), ai=dict(AI_OK, asof="2026-10-12"))
     run_ticks(cap, PRED, ROT, {})
+    assert calls == [] and f"{TD}:eod" not in cap._state
+
+
+def test_eod_missing_todays_bar_is_skipped_at_window_close():
+    cap, calls = make(now=et(21, 0), ai=dict(AI_OK, asof="2026-10-12"))
+    run_ticks(cap, PRED, ROT, {})
     assert calls == [] and cap._state[f"{TD}:eod"] == "skipped"
+
+
+def test_eod_provider_down_at_window_close_is_an_error_not_a_skip():
+    cap, calls = make(now=et(21, 0), ai=None)
+    run_ticks(cap, PRED, ROT, {})
+    assert calls == [] and cap._state[f"{TD}:eod"] == "gave_up"
 
 
 def test_eod_provider_down_retries_instead_of_saving_a_stale_value():

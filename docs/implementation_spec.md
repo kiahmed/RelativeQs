@@ -216,8 +216,10 @@ Behaviour worth knowing:
 settled reading of every registered daily trend is saved: one row per
 `(metric, trade_date)` with `value` and a `detail` JSON. Trends register in
 `daily_capture.TRENDS`; the first is `ai_dependency` (value = dependency now;
-detail = change, windows, themes, headline). A trend whose data has no bar for
-today (holiday) is skipped. Served by `GET /api/trends/{metric}?days=N`, and used
+detail = change, windows, themes, headline). Only a value computed fresh at
+save time counts; a provider outage is retried and, if the window closes,
+logged as an error. A trend with no bar for today (holiday, or the provider
+late publishing it) keeps retrying until the window closes, then is skipped. Served by `GET /api/trends/{metric}?days=N`, and used
 as the AI-dependency fallback when Yahoo is down and nothing is cached.
 
 The AI-dependency inputs stay in memory: the 2-year daily history (every day
