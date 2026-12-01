@@ -585,7 +585,7 @@ class MarketDataService:
                 and now - self._ai_dep_fetched < settings.AI_DEPENDENCY_REFRESH_SECONDS):
             return self._ai_dep_cache
 
-        got = await self._ai_daily_closes(engine.all_symbols())
+        got = await self._ai_daily_closes(engine.all_symbols(), engine.target)
         if got is None:
             # Yahoo failed: serve the last good value, else the saved daily
             # readings (Supabase daily_trends; looked up at most once per
@@ -600,13 +600,20 @@ class MarketDataService:
 
         closes, today_complete = got
         result = engine.compute(closes)
+        if result.get("status") != "ok" and self._ai_dep_cache is not None \
+                and self._ai_dep_cache.get("status") == "ok":
+            # never replace a good reading with a degraded compute
+            logger.warning("[AIDEP] compute returned %s — keeping the last good value",
+                           result.get("status"))
+            return None if fresh_only else self._ai_dep_cache
         self._ai_dep_cache = result
         self._ai_dep_fetched = now
-        if fresh_only and not today_complete:
+        if fresh_only and (not today_complete or result.get("status") != "ok"):
             return None
         return result
 
-    async def _ai_daily_closes(self, symbols: List[str]) -> Optional[Tuple[pd.DataFrame, bool]]:
+    async def _ai_daily_closes(self, symbols: List[str],
+                               target: str = "QQQ") -> Optional[Tuple[pd.DataFrame, bool]]:
         """Daily closes for the AI basket: the history before today (ET), pulled
         once per ET day, plus today's bar from a small 5-day pull. Returns
         (closes, today_complete), or None when the provider fails. When today's
@@ -634,6 +641,13 @@ class MarketDataService:
                 full = await asyncio.to_thread(
                     self._download_intraday_history, symbols, period, "1d")
                 if not _usable(full):
+                    return None
+                # the history is kept all day, so never keep a pull that lost
+                # the target (Yahoo sometimes drops a ticker from a batch)
+                filled = int(full[target].notna().sum()) if target in full.columns else 0
+                if filled < 0.8 * len(full):
+                    logger.warning("[AIDEP] history pull has %d/%d %s closes — rejecting",
+                                   filled, len(full), target)
                     return None
                 hist, today_rows = _split(full.sort_index())
                 self._ai_hist, self._ai_hist_day = hist, today

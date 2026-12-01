@@ -139,6 +139,34 @@ def test_fresh_only_is_none_when_only_saved_readings_exist(market, monkeypatch):
     assert market.cached_ai_dependency()["source"] == "saved"
 
 
+def test_history_pull_missing_the_target_is_not_kept(market, monkeypatch):
+    # seen live: a concurrent pull came back without QQQ; it must not become
+    # the day's cached history
+    good = _closes(AIDependencyEngine().all_symbols())
+    bad = good.drop(columns=["QQQ"])
+    frames = [bad, good]
+
+    def flaky(self, syms, period="7d", interval="1m", prepost=None):
+        self.calls.append((period, interval))
+        return frames.pop(0) if period != "5d" else good.tail(5)
+    monkeypatch.setattr(MarketDataService, "_download_intraday_history", flaky)
+
+    first = asyncio.run(market.fetch_ai_dependency(force=True))
+    assert first["status"] == "warming_up" and market._ai_hist is None
+    second = asyncio.run(market.fetch_ai_dependency(force=True))
+    assert second["status"] == "ok"
+    assert market.calls == [("2y", "1d"), ("2y", "1d")]   # retried the full pull
+
+
+def test_degraded_compute_never_replaces_a_good_value(market, monkeypatch):
+    good = asyncio.run(market.fetch_ai_dependency(force=True))
+    from app.core import ai_dependency as aid
+    monkeypatch.setattr(aid.AIDependencyEngine, "compute",
+                        lambda self, closes: self._empty("warming_up"))
+    assert asyncio.run(market.fetch_ai_dependency(force=True)) is good
+    assert asyncio.run(market.fetch_ai_dependency(force=True, fresh_only=True)) is None
+
+
 def test_incomplete_today_bar_is_dropped_not_read_as_a_flat_move(market):
     asyncio.run(market.fetch_ai_dependency(force=True))   # history pulled
     recent = market._ai_hist.tail(4)
