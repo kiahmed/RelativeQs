@@ -43,6 +43,11 @@ except ImportError:
 # instances (the poll loop's and the API's).
 _YF_DOWNLOAD_LOCK = threading.Lock()
 
+# Full AI-history pulls rejected for missing the SAME basket members this many
+# times in a row are then accepted without them (today's reading is computed
+# but never saved at the end-of-day capture). The target is never tolerated.
+AI_LOST_MEMBER_TOLERANCE = 3
+
 class MarketDataService:
     """Market data service with both mock and Yahoo Finance adapters.
 
@@ -72,6 +77,14 @@ class MarketDataService:
         self._ai_hist: Optional[pd.DataFrame] = None
         self._ai_hist_day: Optional[str] = None
         self._ai_saved_tried: float = float("-inf")   # last saved-readings lookup
+        # back-off after failed/rejected AI pulls (5 min, doubling, capped at
+        # AI_DEPENDENCY_REFRESH_SECONDS); force/fresh_only calls ignore it
+        self._ai_fails: int = 0
+        self._ai_retry_after: float = 0.0
+        # consecutive full pulls missing the same basket members
+        self._ai_lost_streak: int = 0
+        self._ai_lost_last: set = set()
+        self._ai_hist_degraded: bool = False
         # Per-timeframe lead/lag streak state {tf: {symbol, lag_minutes, count,
         # confirmed, window_end}} — promotes a lead only after it recurs on N
         # consecutive new bars (see LEAD_LAG_STREAK_MIN).
@@ -581,16 +594,22 @@ class MarketDataService:
             return None if fresh_only else engine._empty("no_data")
 
         now = time.monotonic()
-        if (not force and not fresh_only and self._ai_dep_cache is not None
-                and now - self._ai_dep_fetched < settings.AI_DEPENDENCY_REFRESH_SECONDS):
-            return self._ai_dep_cache
+        refresh = settings.AI_DEPENDENCY_REFRESH_SECONDS
+        if not force and not fresh_only:
+            if self._ai_dep_cache is not None and now - self._ai_dep_fetched < refresh:
+                return self._ai_dep_cache
+            if now < self._ai_retry_after:
+                # backing off after a failed/rejected pull: the poll runs every
+                # ~30 s and must not re-pull 2y of daily bars each time
+                return self._ai_dep_cache or engine._empty("warming_up")
 
         got = await self._ai_daily_closes(engine.all_symbols(), engine.target)
         if got is None:
+            self._ai_fails += 1
+            self._ai_retry_after = now + min(300 * 2 ** (self._ai_fails - 1), refresh)
             # Yahoo failed: serve the last good value, else the saved daily
             # readings (Supabase daily_trends; looked up at most once per
             # refresh interval), else "warming up".
-            refresh = settings.AI_DEPENDENCY_REFRESH_SECONDS
             if self._ai_dep_cache is None and now - self._ai_saved_tried >= refresh:
                 self._ai_saved_tried = now
                 self._ai_dep_cache = await self._ai_dependency_from_saved(engine)
@@ -598,6 +617,7 @@ class MarketDataService:
                 return None
             return self._ai_dep_cache or engine._empty("warming_up")
 
+        self._ai_fails, self._ai_retry_after = 0, 0.0
         closes, today_complete = got
         result = engine.compute(closes)
         if result.get("status") != "ok" and self._ai_dep_cache is not None \
@@ -653,12 +673,28 @@ class MarketDataService:
                 # every basket member must have closed on the last history day,
                 # else Yahoo dropped it from this batch (last-row presence, not a
                 # fill ratio, so a recently listed member isn't rejected forever)
-                lost = ([s for s in symbols if s not in hist.columns or pd.isna(hist.iloc[-1][s])]
-                        if len(hist) else list(symbols))
-                if lost:
-                    logger.warning("[AIDEP] history pull missing %s on its last day — rejecting", lost)
+                if not len(hist):
                     return None
+                lost = [s for s in symbols if s not in hist.columns or pd.isna(hist.iloc[-1][s])]
+                if lost:
+                    # the same members missing again and again = Yahoo has no
+                    # close for them (e.g. a thin ETF that didn't trade), not a
+                    # dropped batch: after AI_LOST_MEMBER_TOLERANCE tries, compute
+                    # without them but never file that reading at the EOD save
+                    self._ai_lost_streak = (self._ai_lost_streak + 1
+                                            if set(lost) == self._ai_lost_last else 1)
+                    self._ai_lost_last = set(lost)
+                    if target in lost or self._ai_lost_streak < AI_LOST_MEMBER_TOLERANCE:
+                        logger.warning("[AIDEP] history pull missing %s on its last day — "
+                                       "rejecting (%d/%d)", lost, self._ai_lost_streak,
+                                       AI_LOST_MEMBER_TOLERANCE)
+                        return None
+                    logger.warning("[AIDEP] %s missing on %d pulls in a row — computing without "
+                                   "them today (not saved at end of day)", lost, self._ai_lost_streak)
+                    hist = hist.drop(columns=[s for s in lost if s in hist.columns])
+                self._ai_lost_streak, self._ai_lost_last = 0, set()
                 self._ai_hist, self._ai_hist_day = hist, today
+                self._ai_hist_degraded = bool(lost)
                 logger.info("[AIDEP] daily history refreshed: %d days before %s", len(hist), today)
             else:
                 recent = await asyncio.to_thread(
@@ -671,8 +707,10 @@ class MarketDataService:
             return None
 
         hist = self._ai_hist
+        complete = not self._ai_hist_degraded     # a member was dropped today
+        today_rows = today_rows[[c for c in hist.columns if c in today_rows.columns]]
         if today_rows.empty:
-            return hist, True          # no bar for today yet (pre-open / holiday)
+            return hist, complete      # no bar for today yet (pre-open / holiday)
         # every symbol that closed on the last history day must close today too;
         # a gap would otherwise read as a 0% move and skew today's R²
         expected = [c for c in hist.columns if pd.notna(hist.iloc[-1][c])] if len(hist) else []
@@ -682,7 +720,7 @@ class MarketDataService:
             logger.warning("[AIDEP] today's bar incomplete (rows=%d, missing=%s) — using history only",
                            len(today_rows), missing)
             return hist, False
-        return pd.concat([hist, today_rows]).sort_index(), True
+        return pd.concat([hist, today_rows]).sort_index(), complete
 
     async def _ai_dependency_from_saved(self, engine) -> Optional[Dict[str, Any]]:
         """Rebuild the AI-dependency payload from the saved end-of-day readings

@@ -173,6 +173,68 @@ def test_history_pull_missing_a_basket_member_is_not_kept(market, monkeypatch):
     assert market._ai_hist is None
 
 
+def test_failed_pulls_back_off_for_the_poll_but_not_for_the_eod_save(market, monkeypatch):
+    from app.services import market_data as md
+    clock = [1000.0]
+    monkeypatch.setattr(md.time, "monotonic", lambda: clock[0])
+    market.fail = True
+
+    async def none(metric, since=None):
+        return []
+    monkeypatch.setattr(trend_store, "load_trend", none)
+
+    asyncio.run(market.fetch_ai_dependency())            # fails -> back off 300 s
+    clock[0] += 30
+    asyncio.run(market.fetch_ai_dependency())            # poll inside back-off: no pull
+    assert len(market.calls) == 1
+    asyncio.run(market.fetch_ai_dependency(force=True, fresh_only=True))  # EOD ignores it
+    assert len(market.calls) == 2
+    clock[0] += 300                                        # 2nd fail backed off 600 s
+    asyncio.run(market.fetch_ai_dependency())
+    assert len(market.calls) == 2
+    clock[0] += 301
+    market.fail = False
+    out = asyncio.run(market.fetch_ai_dependency())       # back-off over: pull, success
+    assert len(market.calls) == 3 and out["status"] == "ok"
+    assert market._ai_fails == 0 and market._ai_retry_after == 0.0
+
+
+def test_member_missing_every_pull_is_dropped_after_tolerance(market, monkeypatch):
+    # a thin ETF with no close on the last day must not stall the index forever
+    from app.services.market_data import AI_LOST_MEMBER_TOLERANCE
+    good = _closes(AIDependencyEngine().all_symbols())
+    thin = good.copy()
+    thin.iloc[-2, thin.columns.get_loc("AIPO")] = np.nan   # no close on the last history day
+
+    def no_aipo(self, syms, period="7d", interval="1m", prepost=None):
+        self.calls.append((period, interval))
+        return thin if period != "5d" else thin.tail(5)
+    monkeypatch.setattr(MarketDataService, "_download_intraday_history", no_aipo)
+
+    for _ in range(AI_LOST_MEMBER_TOLERANCE - 1):
+        assert asyncio.run(market.fetch_ai_dependency(force=True))["status"] == "warming_up"
+    out = asyncio.run(market.fetch_ai_dependency(force=True))
+    assert out["status"] == "ok" and "AIPO" not in market._ai_hist.columns
+    assert market._ai_hist_degraded is True
+    # computed for the dashboard, but never filed at the end-of-day save
+    assert asyncio.run(market.fetch_ai_dependency(force=True, fresh_only=True)) is None
+
+
+def test_target_missing_is_never_tolerated(market, monkeypatch):
+    from app.services.market_data import AI_LOST_MEMBER_TOLERANCE
+    good = _closes(AIDependencyEngine().all_symbols())
+    no_qqq = good.copy()
+    no_qqq.iloc[-2, no_qqq.columns.get_loc("QQQ")] = np.nan
+
+    def gap(self, syms, period="7d", interval="1m", prepost=None):
+        self.calls.append((period, interval))
+        return no_qqq if period != "5d" else no_qqq.tail(5)
+    monkeypatch.setattr(MarketDataService, "_download_intraday_history", gap)
+    for _ in range(AI_LOST_MEMBER_TOLERANCE + 2):
+        asyncio.run(market.fetch_ai_dependency(force=True))
+    assert market._ai_hist is None
+
+
 def test_young_member_with_short_history_is_accepted(market, monkeypatch):
     # a recently listed member: NaN early on, but it closed on the last day
     good = _closes(AIDependencyEngine().all_symbols())
