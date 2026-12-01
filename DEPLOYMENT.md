@@ -7,8 +7,10 @@ How to stand up RelativeQs from scratch, and how to deploy it.
 | Frontend (Vite/React SPA) | Vercel | https://<frontend>.vercel.app |
 | Backend (FastAPI + poll loop) | a local Docker container | https://<api-host> |
 | Connector (cloudflared) | a local Docker container | — (outbound only) |
-| Auth + Postgres | Supabase Cloud | — |
-| Snapshot + bar history | Upstash Redis | — |
+| Auth + Postgres (incl. the once-a-day captures) | Supabase Cloud | — |
+
+The day's bars and the latest payloads live in the backend's memory; no Redis
+is needed.
 
 The backend is **not** hosted in the cloud. It runs on your machine and is
 published on a permanent HTTPS hostname by a Cloudflare *named* tunnel. The
@@ -34,9 +36,9 @@ where the backend physically is.
       │                        │ http://relativeq-backend:8000  (compose net)
       │                        ▼
       │            ┌───────────────────────┐
-      │            │  relativeq-backend    │──▶ Upstash Redis (rediss://)
-      │            │  FastAPI + poller     │──▶ Yahoo market data
-      │            │  127.0.0.1:8001→8000  │──▶ Stripe / Resend (optional)
+      │            │  relativeq-backend    │──▶ Yahoo market data
+      │            │  FastAPI + poller     │──▶ Stripe / Resend (optional)
+      │            │  127.0.0.1:8001→8000  │
       │            └───────────┬───────────┘
       │                        │ JWT verify / REST
       └────────────────────────┴──────────▶ Supabase Cloud
@@ -64,8 +66,7 @@ AI-dependency index carries across days, and it is computed from the
 provider's daily bars.
 
 **Run only one backend at a time.** Two pollers would each hit Yahoo and
-write the same once-a-day Supabase captures. If a Fly machine is still running
-from the old topology, stop it first (`make fly-stop`).
+write the same once-a-day Supabase captures.
 
 ## Prerequisites
 
@@ -73,11 +74,8 @@ from the old topology, stop it first (`make fly-stop`).
 - Node.js 18+ and npm
 - `vercel` CLI, logged in (`vercel login`)
 - A Supabase project
-- An Upstash Redis database
 - A Cloudflare account holding the DNS zone you'll publish under, plus an API
   token (see [§4](#4-tunnel-env-deployenv))
-
-`flyctl` is only needed if you still operate the legacy Fly backend.
 
 ## 1. Clone and configure
 
@@ -95,7 +93,7 @@ All four copies are gitignored. They have distinct jobs:
 | File | Read by | Holds |
 |---|---|---|
 | `.env` | Vite dev server | local backend URL, Supabase anon key |
-| `backend/.env` | the backend container | Redis, Supabase, Stripe, Resend, providers |
+| `backend/.env` | the backend container | Supabase, Stripe, Resend, providers |
 | `deploy/.env` | `cf-tunnel.sh`, docker compose | Cloudflare token, tunnel name/host |
 | `deploy/.env.production` | `vercel build` | the tunnel URL baked into the bundle |
 
@@ -114,19 +112,12 @@ All four copies are gitignored. They have distinct jobs:
 4. Legacy HS256 projects also need **JWT Secret** → `SUPABASE_JWT_SECRET`.
    Projects using asymmetric keys are verified via JWKS automatically.
 
-## 3. Upstash Redis
+## 3. Redis — not needed
 
-Redis holds the snapshot and the intraday bar history, so the dashboard keeps
-showing data across a backend restart.
-
-1. Create a database at https://upstash.com — region **us-east-1** keeps it
-   close to US market data.
-2. Copy the **TLS (`rediss://`) connection string** into `REDIS_URL` in
-   `backend/.env`.
-
-> With `REDIS_URL` empty the backend still boots, but every cache lookup misses
-> and no bar history is retained. The dashboard will look perpetually
-> "warming up". Set it before you rely on the data.
+The backend keeps the current trading day's bars and the latest payloads in
+memory and rebuilds the day from the provider after a restart. Leave
+`REDIS_URL` unset. (The cache can still persist chosen key prefixes to a Redis
+via `REDIS_PERSIST_PREFIXES`, but nothing uses that by default.)
 
 ## 4. Tunnel env (`deploy/.env`)
 
@@ -190,7 +181,6 @@ Required:
 
 ```env
 DATA_PROVIDER=yahoo
-REDIS_URL=rediss://default:...@...upstash.io:6379
 
 SUPABASE_URL=https://YOUR-PROJECT-REF.supabase.co
 SUPABASE_SERVICE_KEY=...
@@ -297,19 +287,6 @@ A normal restart is `make be-down && make be-up`. The tunnel survives it —
 the hostname and DNS live in Cloudflare, so nothing needs re-pointing and the
 frontend needs no rebuild.
 
-## 10. Legacy: the Fly backend
-
-Fly used to host the backend, before the tunnel superseded it. The plumbing is
-still present and usable: `deploy/fly.toml` (app name, region), `make deploy-be`,
-`make secrets`, `make fly-*`. Everything reads the app name from `deploy/fly.toml`
-(override for a one-off with `FLY_APP=... make deploy-be`).
-
-If you ever run both, remember the singleton rule — `make fly-stop` before
-`make be-up`, or `make takeover` to do both. `deploy_to_cloud.sh` will *not*
-overwrite `deploy/.env.production` with the Fly URL while `RELQS_API_HOST` is
-set in `deploy/.env`, so a stray backend deploy can't silently repoint the
-frontend away from the tunnel.
-
 ## Troubleshooting
 
 - **Hostname doesn't resolve** — the CNAME is missing. `make tunnel-status`
@@ -324,21 +301,16 @@ frontend away from the tunnel.
   rather than `:?` so a missing token doesn't break `down` / `logs` / `ps`.)
 - **Connector can't hold a connection under WSL2** — QUIC over UDP degrades
   behind WSL2's NAT. Compose already forces `TUNNEL_TRANSPORT_PROTOCOL: http2`.
-- **Dashboard perpetually "warming up"** — `REDIS_URL` is unset or wrong, so
-  nothing persists between polls. It must be the `rediss://` Upstash string,
-  **unquoted** — Compose's `env_file` passes values through literally (unlike
-  a shell), so `REDIS_URL="rediss://..."` hands the app a literal leading `"`
-  and `redis.from_url()` rejects it as schemeless. `redis://127.0.0.1` also
-  fails: it points the container at itself.
+- **Dashboard "warming up"** — expected for the first ~45 minutes of a day's
+  bars (pre-market starts 04:00 ET); stability needs two 2-hour windows. If it
+  never clears, check `make be-logs` for provider fetch errors.
 - **Edited `backend/.env` or `deploy/.env` and nothing changed** —
   `make be-restart` / `docker compose restart` restarts the existing
   container's process; it does not re-read `env_file`. An edited value only
   takes effect after the container is recreated: `make be-up` (rebuilds too)
   or `docker compose --env-file deploy/.env -f backend/docker-compose.yml up -d`.
   Verify what a container actually has with
-  `docker exec relativeq-backend printenv REDIS_URL`.
-- **Bar history truncated or resetting** — two pollers on one Upstash database.
-  Check for (and stop) a stray Fly machine with `make fly-stop`.
+  `docker exec relativeq-backend printenv <VAR>`.
 - **CORS error on the deployed site** — the Vercel origin isn't in
   `CORS_ORIGINS` in `backend/.env`. Add it and `make be-restart`.
 - **Frontend still calls the old backend** — the URL is inlined at build time.

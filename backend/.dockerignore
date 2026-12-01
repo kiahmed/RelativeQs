@@ -1,6 +1,6 @@
-# Keep secrets, local state, and dev cruft out of the Fly image.
-# Secrets are injected at runtime via `fly secrets set` (see deploy_to_cloud.sh),
-# never baked into the layer.
+# Keep secrets, local state, and dev cruft out of the backend image.
+# Secrets are injected at runtime from backend/.env (compose env_file), never
+# baked into the layer.
 .env
 .env.*
 !.env.example

@@ -5,8 +5,8 @@
 # snapshot:latest / qqq_score:latest within one cycle (~POLL_INTERVAL_SECONDS),
 # and history:* entries are refetched from the data provider on the next call.
 #
-# Redis is the managed Upstash instance the backend (local or Fly) points at
-# via REDIS_URL -- there's no local Redis container to exec into anymore.
+# Redis is the managed Upstash instance REDIS_URL points at -- there's no local
+# Redis container to exec into.
 #
 # usage:
 #   ./clear-redis-cache.sh           # delete app keys (snapshot, qqq_score, history)

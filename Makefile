@@ -3,7 +3,7 @@
 #                     + a Cloudflare named tunnel publishing it at
 #                       https://<api-host>
 #   Local frontend -> Vite (npm)
-#   Cloud          -> deploy_to_cloud.sh (Vercel UI -> the tunnel above)
+#   Cloud frontend -> deploy_to_cloud.sh (Vercel UI -> the tunnel above)
 #
 # Run `make` or `make help` to list targets.
 
@@ -13,8 +13,6 @@ DEPLOY   := ./deploy_to_cloud.sh
 TUNNEL   := ./deploy/cf-tunnel.sh
 SERVICE  := relqs-web-service
 PROJECT  := relqs_backend
-# App name comes from deploy/fly.toml; override with `make <target> FLY_APP=...`.
-FLY_APP  ?= $(shell awk -F'"' '/^app[[:space:]]*=/{print $$2; exit}' deploy/fly.toml 2>/dev/null)
 
 # Pass extra flags through, e.g.  make deploy ARGS="-n"  /  make quotes ARGS="QQQ SMH"
 ARGS ?=
@@ -85,64 +83,18 @@ dev: be-up ## Start backend (docker) then run frontend dev server
 
 down: be-down ## Stop the local backend stack
 
-## Cloud — deploy (Fly.io + Vercel)
-deploy: ## Deploy both backend and frontend (ARGS for extra flags)
+## Cloud — frontend deploy (Vercel; the backend runs locally, see be-up)
+deploy: ## Build + deploy the frontend to Vercel (ARGS for extra flags)
 	$(DEPLOY) $(ARGS)
 
-deploy-be: ## Deploy only the backend to Fly.io
-	$(DEPLOY) -b $(ARGS)
+deploy-fe: ## Same as deploy
+	$(DEPLOY) $(ARGS)
 
-deploy-fe: ## Deploy only the frontend to Vercel
-	$(DEPLOY) -f $(ARGS)
-
-deploy-dry: ## Dry-run the full deploy (prints commands, runs nothing)
+deploy-dry: ## Dry-run the frontend deploy (prints commands, runs nothing)
 	$(DEPLOY) -n -y
 
-# The backend is a SINGLETON poller (it writes the once-a-day Supabase captures
-# and hits Yahoo every cycle). Fly and a local container must never run at the
-# same time. Stop Fly first.
-fly-stop: ## Stop the Fly machine(s) so the local backend is the only poller
-	@flyctl machine list --app $(FLY_APP) -q | xargs -r -n1 flyctl machine stop --app $(FLY_APP)
-	@flyctl machine list --app $(FLY_APP)
-
-fly-start: ## Restart the stopped Fly machine(s) (stop the local backend first)
-	@flyctl machine list --app $(FLY_APP) -q | xargs -r -n1 flyctl machine start --app $(FLY_APP)
-	@flyctl machine list --app $(FLY_APP)
-
-# Full teardown: machines first, then the app record itself (name, IPs/DNS and
-# every synced secret). Irreversible — the $(FLY_APP) name is released and can
-# be claimed by anyone. backend/.env still holds the secrets, so a rebuild from
-# scratch is 'make deploy-be-secrets'. Each step tolerates an already-missing
-# resource so a half-torn-down app still cleans up instead of erroring out.
-fly-destroy: ## Tear down Fly completely: machines + app — irreversible
-	@if ! command -v flyctl >/dev/null 2>&1; then \
-	  echo "flyctl not installed — nothing to tear down"; \
-	elif ! flyctl status --app $(FLY_APP) >/dev/null 2>&1; then \
-	  echo "no Fly app '$(FLY_APP)' — nothing to tear down"; \
-	else \
-	  echo "→ destroying machines…"; \
-	  flyctl scale count 0 --app $(FLY_APP) --yes || echo "  (no machines — continuing)"; \
-	  echo "→ destroying app '$(FLY_APP)'…"; \
-	  flyctl apps destroy $(FLY_APP) --yes || echo "  (app already gone — continuing)"; \
-	  echo "✓ Fly teardown complete"; \
-	fi
-
-takeover: fly-stop be-up ## Stop Fly, then start the local backend on the same Upstash
-	@echo "✓ Fly stopped, local backend up on :8001 — it now owns the Upstash keys"
-
-## Cloud — checks
 vercel-check: ## Verify Vercel login / token
 	@vercel whoami && echo "OK: logged in to Vercel" || echo "FAIL: run 'vercel login' or export VERCEL_TOKEN"
-
-fly-check: ## Verify Fly login / token
-	@flyctl auth whoami && echo "OK: logged in to Fly" || echo "FAIL: run 'fly auth login' or export FLY_API_TOKEN"
-
-## Cloud — secrets / env
-secrets: ## Push backend/.env -> Fly secrets (api keys & tokens)
-	$(DEPLOY) --sync-secrets
-
-deploy-be-secrets: ## Sync secrets, then deploy the backend
-	$(DEPLOY) -b --sync-secrets $(ARGS)
 
 ## Utilities
 clear-cache: ## Clear Redis market-data cache (prompts for confirmation)
@@ -164,6 +116,5 @@ prune: ## Remove THIS project's exited containers, dangling images & old build c
 .PHONY: help be-up be-down be-restart be-build be-logs be-ps be-shell \
         fe-install fe-dev fe-build fe-preview fe-test dev down \
         tunnel-create tunnel-status tunnel-delete \
-        deploy deploy-be deploy-fe deploy-dry vercel-check fly-check \
-        fly-stop fly-start fly-destroy takeover \
-        secrets deploy-be-secrets clear-cache quotes prune
+        deploy deploy-fe deploy-dry vercel-check \
+        clear-cache quotes prune
