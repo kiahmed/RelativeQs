@@ -217,7 +217,8 @@ async def _poll_and_broadcast():
                 len(ws_manager.active),
             )
 
-            # once-a-day persistence: 09:28 ET overnight movers, 10:05 ET highlights
+            # once-a-day persistence: 09:28 ET overnight movers, 10:05 ET
+            # highlights, 20:00 ET settled daily trends (each pruned to retention)
             try:
                 await daily_capture.tick(prediction, rotation, qqq_score)
             except Exception:

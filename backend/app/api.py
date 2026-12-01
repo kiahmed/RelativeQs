@@ -1,7 +1,11 @@
 from fastapi import APIRouter, HTTPException, Depends, Response
 import os
 import logging
+from datetime import datetime, timedelta
 from typing import Optional
+from zoneinfo import ZoneInfo
+from app.daily_capture import TRENDS
+from app.services import trend_store
 from app.services.market_data import MarketDataService
 from app.services.cache import MemoryCache, SNAPSHOT_KEY, QQQ_SCORE_KEY, PREDICTION_KEY, ROTATION_KEY
 from app.services.rotation_store import RotationStore
@@ -89,6 +93,23 @@ async def rotation_history(limit: Optional[int] = 30):
     """Persisted daily rotation backtests (intraday-final vs daily-read agreement)."""
     logger.info("[API] GET /rotation/history limit=%s", limit)
     return {"history": rotation_store.history(limit=limit or 30)}
+
+
+@router.get("/trends/{metric}")
+async def trend_history(metric: str, days: Optional[int] = 365):
+    """Saved end-of-day readings for a daily trend (e.g. ``ai_dependency``),
+    oldest first, from Supabase ``daily_trends``. Survives restarts and serves
+    clients that join later; empty until the first 20:00 ET save."""
+    known = {t["metric"] for t in TRENDS}
+    if metric not in known:
+        raise HTTPException(status_code=404, detail=f"unknown trend '{metric}'")
+    days = max(1, min(int(days or 365), 3650))
+    since = (datetime.now(ZoneInfo("America/New_York")).date() - timedelta(days=days))
+    logger.info("[API] GET /trends/%s days=%s", metric, days)
+    rows = await trend_store.load_trend(metric, since=since)
+    return {"metric": metric, "points": [
+        {"date": r["trade_date"], "value": r.get("value"), "detail": r.get("detail")}
+        for r in rows]}
 
 
 @router.get("/premarket")

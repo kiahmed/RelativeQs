@@ -1,15 +1,20 @@
 """
 Once-a-day persistence of "what was the picture that day".
 
-Two captures, written to Supabase Postgres (tables in
-``supabase/migrations/0003_daily_picture.sql``) and joined on ``trade_date``
-(the US/Eastern calendar date):
+Three captures, written to Supabase Postgres (``supabase/migrations/``) and
+keyed on ``trade_date`` (the US/Eastern calendar date):
 
   * 09:28 ET  ``overnight_movers_stats`` — one row per overnight mover, taken
               from the pre-market board just before the 09:30 open.
   * 10:05 ET  ``daily_highlights``      — one row for the day: breadth, rotation
               flow, AI-capex dependency (last ~2 weeks), internal health,
               strongest sector, fragility, confirmation, correlation regime.
+  * 20:00 ET  ``daily_trends``          — the day's SETTLED reading of every
+              registered daily trend (``TRENDS``; first: ai_dependency), taken
+              after all US trading has stopped. New trends register here.
+
+After each successful write the table is pruned to its retention window
+(``*_RETENTION_DAYS``; 0 = keep forever).
 
 The scheduler is driven by the backend poll loop (``tick`` is called once per
 cycle), so it needs no separate process. Each capture is idempotent — an
@@ -33,6 +38,7 @@ import aiohttp
 
 from app.config import settings
 from app.core.rotation import DISPLAY_NAMES
+from app.services.trend_store import TRENDS_TABLE, prune
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +50,7 @@ HIGHLIGHTS_TABLE = "daily_highlights"
 # restart or a failed write). The actual ``captured_at`` is always recorded.
 MOVERS_GRACE = timedelta(minutes=15)
 HIGHLIGHTS_GRACE = timedelta(minutes=30)
+EOD_GRACE = timedelta(minutes=60)
 RETRY_AFTER_SECONDS = 60
 AI_TREND_POINTS = 10  # ~2 trading weeks of daily dependency readings
 
@@ -298,6 +305,44 @@ async def upsert(table: str, rows: List[Dict[str, Any]], on_conflict: str) -> Tu
 
 
 Writer = Callable[[str, List[Dict[str, Any]], str], Awaitable[Tuple[bool, str]]]
+Pruner = Callable[..., Awaitable[Tuple[bool, str]]]
+
+
+# ---------------------------------------------------------------------------
+# daily trends (end-of-day capture)
+# ---------------------------------------------------------------------------
+# A trend builder returns the day's settled reading as (value, detail),
+# "retry" (data not ready yet), or "skip" (nothing to save today, e.g. a
+# market holiday). Register new daily trends in TRENDS; each gets its own
+# retention setting and lands in daily_trends under its metric name.
+TrendResult = Any  # Tuple[Optional[float], Dict[str, Any]] | "retry" | "skip"
+
+
+async def ai_dependency_trend(market, trade_date: date) -> TrendResult:
+    """Settled AI-dependency reading for ``trade_date`` (after the close)."""
+    ai = await market.fetch_ai_dependency(force=True)
+    if not ai or ai.get("status") != "ok":
+        return "retry"
+    if ai.get("asof") != trade_date.isoformat():
+        # no daily bar for today (holiday) — don't file another day's value
+        logger.info("[CAPTURE] eod: ai_dependency asof %s is not %s — skipping",
+                    ai.get("asof"), trade_date)
+        return "skip"
+    detail = {k: ai.get(k) for k in (
+        "change", "change_lookback_days", "window_days", "themes", "windows", "headline")}
+    return _num(ai.get("dependency_now")), detail
+
+
+TRENDS: List[Dict[str, Any]] = [
+    {"metric": "ai_dependency", "build": ai_dependency_trend,
+     "retention": "AI_TREND_RETENTION_DAYS"},
+]
+
+
+def _cutoff(trade_date: date, retention_setting: str) -> Optional[date]:
+    """First trade_date to keep, or None when retention is 0 (keep forever)."""
+    days = int(getattr(settings, retention_setting, 0) or 0)
+    return trade_date - timedelta(days=days) if days > 0 else None
 
 
 # ---------------------------------------------------------------------------
@@ -307,10 +352,13 @@ class DailyCapture:
     """Runs the two captures at their ET times, driven by the poll loop."""
 
     def __init__(self, market, writer: Writer = upsert,
-                 clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)):
+                 clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+                 pruner: Pruner = prune, trends: Optional[List[Dict[str, Any]]] = None):
         self.market = market
         self.writer = writer
         self.clock = clock
+        self.pruner = pruner
+        self.trends = TRENDS if trends is None else trends
         self._state: Dict[str, str] = {}        # f"{date}:{job}" -> done|skipped|gave_up
         self._next_try: Dict[str, float] = {}   # job key -> monotonic time
         self._inflight: set = set()
@@ -322,6 +370,7 @@ class DailyCapture:
         return {
             "movers": (_parse_hhmm(settings.OVERNIGHT_CAPTURE_TIME, dtime(9, 28)), MOVERS_GRACE),
             "highlights": (_parse_hhmm(settings.HIGHLIGHTS_CAPTURE_TIME, dtime(10, 5)), HIGHLIGHTS_GRACE),
+            "eod": (_parse_hhmm(settings.EOD_CAPTURE_TIME, dtime(20, 0)), EOD_GRACE),
         }
 
     def due_jobs(self, now_utc: datetime) -> List[str]:
@@ -369,6 +418,8 @@ class DailyCapture:
         try:
             if job == "movers":
                 outcome = await self._capture_movers(trade_date, now_utc)
+            elif job == "eod":
+                outcome = await self._capture_trends(trade_date, now_utc)
             else:
                 outcome = await self._capture_highlights(
                     trade_date, now_utc, prediction, rotation, qqq_score)
@@ -416,6 +467,7 @@ class DailyCapture:
             logger.error("[CAPTURE] movers write failed: %s", err)
             return "retry"
         logger.info("[CAPTURE] movers: %d rows saved for %s", len(rows), trade_date)
+        await self._prune(MOVERS_TABLE, _cutoff(trade_date, "MOVERS_RETENTION_DAYS"))
         return "done"
 
     async def _capture_highlights(self, trade_date: date, now_utc: datetime,
@@ -433,4 +485,52 @@ class DailyCapture:
             return "retry"
         logger.info("[CAPTURE] highlights saved for %s (health=%s breadth=%s)",
                     trade_date, row.get("health_score"), row.get("breadth_state"))
+        await self._prune(HIGHLIGHTS_TABLE, _cutoff(trade_date, "HIGHLIGHTS_RETENTION_DAYS"))
         return "done"
+
+    async def _capture_trends(self, trade_date: date, now_utc: datetime) -> str:
+        """End of day: save every registered trend's settled reading."""
+        rows, pending = [], []
+        for spec in self.trends:
+            metric = spec["metric"]
+            try:
+                res = await spec["build"](self.market, trade_date)
+            except Exception:
+                logger.exception("[CAPTURE] eod: %s builder crashed", metric)
+                res = "retry"
+            if res == "retry":
+                pending.append(metric)
+            elif res != "skip":
+                value, detail = res
+                rows.append(_clean({
+                    "metric": metric, "trade_date": trade_date.isoformat(),
+                    "value": value, "detail": detail, "captured_at": now_utc.isoformat(),
+                }))
+        if rows:
+            ok, err = await self.writer(TRENDS_TABLE, rows, "metric,trade_date")
+            if not ok:
+                logger.error("[CAPTURE] eod write failed: %s", err)
+                return "retry"
+            logger.info("[CAPTURE] eod: saved %s for %s",
+                        ", ".join(r["metric"] for r in rows), trade_date)
+            saved = {r["metric"] for r in rows}
+            for spec in self.trends:
+                if spec["metric"] in saved:
+                    await self._prune(TRENDS_TABLE, _cutoff(trade_date, spec["retention"]),
+                                      {"metric": spec["metric"]})
+        if pending:
+            logger.warning("[CAPTURE] eod: not ready yet: %s", ", ".join(pending))
+            return "retry"   # re-saving the ready rows next try is an idempotent upsert
+        return "done" if rows else "skipped"
+
+    async def _prune(self, table: str, before: Optional[date],
+                     filters: Optional[Dict[str, str]] = None) -> None:
+        """Best-effort retention: a failed delete never fails the capture."""
+        if before is None:
+            return
+        ok, err = await self.pruner(table, before, filters)
+        if ok:
+            logger.info("[CAPTURE] pruned %s%s rows before %s", table,
+                        f" {filters}" if filters else "", before)
+        else:
+            logger.warning("[CAPTURE] prune %s failed: %s", table, err)

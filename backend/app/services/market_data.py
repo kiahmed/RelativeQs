@@ -63,11 +63,14 @@ class MarketDataService:
         # (period, interval) of the remembered frame — the throttle only reuses
         # it for an identical request so a 7d backfill never gets served a 1d frame.
         self._last_yahoo_params: tuple = (None, None)
-        # AI-capex dependency is a slow DAILY metric — cache it in-process and
-        # only refetch daily bars every AI_DEPENDENCY_REFRESH_SECONDS so the
-        # ~12s intraday poll never re-pulls 2y of daily history.
+        # AI-capex dependency is a slow DAILY metric — cache it in-process. The
+        # 2y daily history (every day BEFORE today, ET) is pulled once per ET
+        # day; every AI_DEPENDENCY_REFRESH_SECONDS only today's bar is fetched
+        # and spliced on, so the poll never re-pulls 2y of daily history.
         self._ai_dep_cache: Optional[Dict[str, Any]] = None
         self._ai_dep_fetched: float = 0.0
+        self._ai_hist: Optional[pd.DataFrame] = None
+        self._ai_hist_day: Optional[str] = None
         # Per-timeframe lead/lag streak state {tf: {symbol, lag_minutes, count,
         # confirmed, window_end}} — promotes a lead only after it recurs on N
         # consecutive new bars (see LEAD_LAG_STREAK_MIN).
@@ -575,31 +578,85 @@ class MarketDataService:
                 and now - self._ai_dep_fetched < settings.AI_DEPENDENCY_REFRESH_SECONDS):
             return self._ai_dep_cache
 
-        symbols = engine.all_symbols()
-        period = getattr(settings, "AI_DEPENDENCY_PERIOD", "2y")
-        try:
-            closes = await asyncio.to_thread(
-                self._download_intraday_history, symbols, period, "1d"
-            )
-        except Exception:
-            logger.exception("[AIDEP] daily fetch failed")
-            return self._ai_dep_cache or engine._empty("warming_up")
-
-        if closes is None or getattr(closes, "empty", True):
-            return self._ai_dep_cache or engine._empty("warming_up")
-
-        # Sanity guard: a "2y" daily pull is ~500 rows. Far more = we were handed
-        # intraday data (a thread-safety clobber). Reject rather than memoize
-        # garbage for an hour; serve the last good value instead.
-        if len(closes) > 800:
-            logger.warning("[AIDEP] daily pull looks intraday (%d rows) — rejecting",
-                           len(closes))
+        closes = await self._ai_daily_closes(engine.all_symbols())
+        if closes is None:
+            # Yahoo failed: serve the last good value, else the saved daily
+            # readings (Supabase daily_trends), else "warming up".
+            if self._ai_dep_cache is None:
+                self._ai_dep_cache = await self._ai_dependency_from_saved(engine)
             return self._ai_dep_cache or engine._empty("warming_up")
 
         result = engine.compute(closes)
         self._ai_dep_cache = result
         self._ai_dep_fetched = now
         return result
+
+    async def _ai_daily_closes(self, symbols: List[str]) -> Optional[pd.DataFrame]:
+        """Daily closes for the AI basket: the history before today (ET), pulled
+        once per ET day, plus today's bar from a small 5-day pull. None when
+        the provider fails."""
+        today = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
+
+        def _usable(df) -> bool:
+            # a "2y" daily pull is ~500 rows; far more = we were handed intraday
+            # data (a thread-safety clobber) — reject rather than memoize garbage
+            if df is None or getattr(df, "empty", True):
+                return False
+            if len(df) > 800:
+                logger.warning("[AIDEP] daily pull looks intraday (%d rows) — rejecting", len(df))
+                return False
+            return True
+
+        def _split(df):
+            labels = et_dates(df.index)
+            return (df.loc[[l < today for l in labels]], df.loc[[l == today for l in labels]])
+
+        try:
+            if self._ai_hist is None or self._ai_hist_day != today:
+                period = getattr(settings, "AI_DEPENDENCY_PERIOD", "2y")
+                full = await asyncio.to_thread(
+                    self._download_intraday_history, symbols, period, "1d")
+                if not _usable(full):
+                    return None
+                hist, today_rows = _split(full.sort_index())
+                self._ai_hist, self._ai_hist_day = hist, today
+                logger.info("[AIDEP] daily history refreshed: %d days before %s", len(hist), today)
+            else:
+                recent = await asyncio.to_thread(
+                    self._download_intraday_history, symbols, "5d", "1d")
+                if not _usable(recent):
+                    return None
+                _, today_rows = _split(recent.sort_index())
+        except Exception:
+            logger.exception("[AIDEP] daily fetch failed")
+            return None
+        return pd.concat([self._ai_hist, today_rows]).sort_index()
+
+    async def _ai_dependency_from_saved(self, engine) -> Optional[Dict[str, Any]]:
+        """Rebuild the AI-dependency payload from the saved end-of-day readings
+        (Supabase daily_trends) when the provider is down. None if none saved."""
+        from app.services.trend_store import load_trend
+        rows = [r for r in await load_trend("ai_dependency") if r.get("value") is not None]
+        if not rows:
+            return None
+        last = rows[-1]
+        d = last.get("detail") or {}
+        logger.warning("[AIDEP] provider down — serving %d saved daily readings (to %s)",
+                       len(rows), last["trade_date"])
+        return {
+            "status": "ok",
+            "source": "saved",
+            "target": engine.target,
+            "asof": last["trade_date"],
+            "dependency_now": last["value"],
+            "dependency_trend": [{"date": r["trade_date"], "value": r["value"]} for r in rows],
+            "change": d.get("change") or 0.0,
+            "change_lookback_days": d.get("change_lookback_days"),
+            "window_days": d.get("window_days") or engine.window,
+            "themes": d.get("themes") or [],
+            "windows": d.get("windows") or [],
+            "headline": d.get("headline"),
+        }
 
     async def _get_daily_universe_bars(self) -> Optional[pd.DataFrame]:
         """Daily close bars for the ETF universe (cross-day lead/lag). Cached in

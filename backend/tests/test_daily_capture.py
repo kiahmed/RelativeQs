@@ -84,12 +84,23 @@ def test_highlights_warming_up_has_nulls_not_fake_numbers():
     assert row["fragility_level"] == "Unknown" and row["rotation"] is None
 
 
+AI_OK = {"status": "ok", "asof": "2026-10-13", "dependency_now": 0.42, "change": 0.03,
+         "change_lookback_days": 21, "window_days": 21, "themes": [{"key": "memory"}],
+         "windows": [], "headline": "h"}
+
+
 class FakeMarket:
-    def __init__(self, board):
+    def __init__(self, board, ai=None):
         self.board = board
+        self.ai = AI_OK if ai is None else ai
+        self.ai_force = []
 
     async def fetch_premarket_board(self, force=False):
         return self.board
+
+    async def fetch_ai_dependency(self, force=False):
+        self.ai_force.append(force)
+        return self.ai
 
 
 @pytest.fixture(autouse=True)
@@ -99,14 +110,21 @@ def _supabase(monkeypatch):
     monkeypatch.setattr(settings, "DAILY_CAPTURE_ENABLED", True)
 
 
-def make(board=BOARD, ok=True, now=None):
-    calls = []
+def make(board=BOARD, ok=True, now=None, ai=None, prune_ok=True):
+    calls, pruned, written = [], [], []
 
     async def writer(table, rows, conflict):
         calls.append((table, len(rows), conflict))
+        written.extend(rows)
         return (ok, "" if ok else "boom")
 
-    cap = dc.DailyCapture(FakeMarket(board), writer=writer, clock=lambda: now or et(9, 28))
+    async def pruner(table, before, filters=None):
+        pruned.append((table, before, filters))
+        return (prune_ok, "" if prune_ok else "nope")
+
+    cap = dc.DailyCapture(FakeMarket(board, ai), writer=writer, pruner=pruner,
+                          clock=lambda: now or et(9, 28))
+    cap.pruned, cap.written = pruned, written
     return cap, calls
 
 
@@ -127,7 +145,12 @@ def test_windows_and_weekend():
     assert cap.due_jobs(et(9, 50)) == []
     assert cap.due_jobs(et(10, 5)) == ["highlights"]
     assert cap.due_jobs(et(10, 36)) == []
+    assert cap.due_jobs(et(19, 59)) == []
+    assert cap.due_jobs(et(20, 0)) == ["eod"]
+    assert cap.due_jobs(et(21, 0)) == ["eod"]
+    assert cap.due_jobs(et(21, 1)) == []
     assert cap.due_jobs(et(9, 28, date(2026, 10, 17))) == []  # Saturday
+    assert cap.due_jobs(et(20, 0, date(2026, 10, 17))) == []  # Saturday
 
 
 def test_movers_written_once_per_day():
@@ -165,3 +188,77 @@ def test_disabled_without_supabase(monkeypatch):
     cap, calls = make()
     run_ticks(cap, PRED, ROT, {})
     assert calls == []
+
+
+# --- retention ---------------------------------------------------------------
+def test_movers_pruned_to_retention_after_write(monkeypatch):
+    monkeypatch.setattr(settings, "MOVERS_RETENTION_DAYS", 30)
+    cap, _ = make()
+    run_ticks(cap, PRED, ROT, {})
+    assert cap.pruned == [("overnight_movers_stats", date(2026, 9, 13), None)]
+
+
+def test_highlights_pruned_to_retention_after_write(monkeypatch):
+    monkeypatch.setattr(settings, "HIGHLIGHTS_RETENTION_DAYS", 365)
+    cap, _ = make(now=et(10, 5))
+    run_ticks(cap, PRED, ROT, {"price": 1.0})
+    assert cap.pruned == [("daily_highlights", date(2025, 10, 13), None)]
+
+
+def test_retention_zero_keeps_everything(monkeypatch):
+    monkeypatch.setattr(settings, "MOVERS_RETENTION_DAYS", 0)
+    cap, _ = make()
+    run_ticks(cap, PRED, ROT, {})
+    assert cap.pruned == [] and cap._state[f"{TD}:movers"] == "done"
+
+
+def test_no_prune_when_write_fails():
+    cap, _ = make(ok=False)
+    run_ticks(cap, PRED, ROT, {})
+    assert cap.pruned == []
+
+
+def test_failed_prune_does_not_fail_the_capture():
+    cap, calls = make(prune_ok=False)
+    run_ticks(cap, PRED, ROT, {})
+    assert calls and cap._state[f"{TD}:movers"] == "done"
+
+
+# --- end-of-day trends ---------------------------------------------------------
+def test_eod_saves_settled_ai_reading_and_prunes_that_metric(monkeypatch):
+    monkeypatch.setattr(settings, "AI_TREND_RETENTION_DAYS", 365)
+    cap, calls = make(now=et(20, 0))
+    run_ticks(cap, PRED, ROT, {}, times=2)  # second cycle: already done
+    assert calls == [("daily_trends", 1, "metric,trade_date")]
+    row = cap.written[0]
+    assert row["metric"] == "ai_dependency" and row["trade_date"] == "2026-10-13"
+    assert row["value"] == 0.42 and row["detail"]["change"] == 0.03
+    assert row["detail"]["themes"] == [{"key": "memory"}]
+    assert cap.market.ai_force == [True]       # fresh, settled read at 20:00
+    assert cap.pruned == [("daily_trends", date(2025, 10, 13), {"metric": "ai_dependency"})]
+    assert cap._state[f"{TD}:eod"] == "done"
+
+
+def test_eod_holiday_is_skipped_not_filed_under_today():
+    cap, calls = make(now=et(20, 0), ai=dict(AI_OK, asof="2026-10-12"))
+    run_ticks(cap, PRED, ROT, {})
+    assert calls == [] and cap._state[f"{TD}:eod"] == "skipped"
+
+
+def test_eod_retries_until_the_trend_is_ready():
+    cap, calls = make(now=et(20, 0), ai={"status": "warming_up"})
+    run_ticks(cap, PRED, ROT, {})
+    assert calls == [] and f"{TD}:eod" not in cap._state
+
+
+def test_eod_writes_every_registered_trend():
+    async def other(market, trade_date):
+        return 1.5, {"k": "v"}
+
+    cap, calls = make(now=et(20, 0))
+    cap.trends = dc.TRENDS + [{"metric": "other", "build": other,
+                               "retention": "AI_TREND_RETENTION_DAYS"}]
+    run_ticks(cap, PRED, ROT, {})
+    assert calls == [("daily_trends", 2, "metric,trade_date")]
+    assert {r["metric"] for r in cap.written} == {"ai_dependency", "other"}
+    assert {f["metric"] for _, _, f in cap.pruned} == {"ai_dependency", "other"}

@@ -143,7 +143,9 @@ next pre-market starts.
 | In-process pre-market cache | Overnight board | memory | `PREMARKET_REFRESH_SECONDS` (900 s) |
 | In-process AI-dependency cache | Daily-bar index | memory | `AI_DEPENDENCY_REFRESH_SECONDS` (3600 s) |
 | SQLite `rotation.db` | One settled rotation backtest per date | container disk (lost on rebuild) | until rebuild |
-| Supabase `overnight_movers_stats`, `daily_highlights` (view `daily_picture`) | The morning's movers and the day's key takeaways (§3.5) | Postgres | permanent |
+| Supabase `overnight_movers_stats`, `daily_highlights` (view `daily_picture`) | The morning's movers and the day's key takeaways (§3.5) | Postgres | 30 d / 365 d (`*_RETENTION_DAYS`) |
+| Supabase `daily_trends` | Settled end-of-day reading per daily trend (first: AI dependency) (§3.5) | Postgres | 365 d per metric (`AI_TREND_RETENTION_DAYS`) |
+| In-process AI daily history | 2 y of daily closes before today | memory | pulled once per ET day |
 
 **Singleton rule:** run exactly one backend. The poll loop and the API share
 the process memory that holds the day's bars and the latest payloads.
@@ -169,7 +171,7 @@ XLI, IWM, XLE, XLP, TLT`. Constituents come from a committed snapshot
 
 ### 3.5 Daily persistence
 
-Two captures run inside the poll loop (`DailyCapture.tick`, once per cycle),
+Three captures run inside the poll loop (`DailyCapture.tick`, once per cycle),
 weekdays only, in US/Eastern time. Tables live in Supabase Postgres
 (`supabase/migrations/0003_daily_picture.sql`, applied by hand in the SQL
 editor like the earlier migrations) and are written with the service-role key.
@@ -204,9 +206,29 @@ Behaviour worth knowing:
 - **Warming up:** if the engines aren't ready, columns are `null` (and
   `direction = 'warming up'`) — never filled with made-up numbers.
 - Configuration: `DAILY_CAPTURE_ENABLED`, `OVERNIGHT_CAPTURE_TIME`,
-  `HIGHLIGHTS_CAPTURE_TIME` (see `backend/.env.example`). Needs `SUPABASE_URL` and
-  `SUPABASE_SERVICE_KEY`; without them the captures are disabled with one warning.
+  `HIGHLIGHTS_CAPTURE_TIME`, `EOD_CAPTURE_TIME` (see `backend/.env.example`). Needs
+  `SUPABASE_URL` and `SUPABASE_SERVICE_KEY`; without them the captures are
+  disabled with one warning.
 - RLS is on with no policies: only the backend (service role) can read or write.
+
+**End-of-day trends (`daily_trends`, migration 0004).** At **20:00 ET**
+(`EOD_CAPTURE_TIME`, window 60 min, weekdays), after all US trading stops, the
+settled reading of every registered daily trend is saved: one row per
+`(metric, trade_date)` with `value` and a `detail` JSON. Trends register in
+`daily_capture.TRENDS`; the first is `ai_dependency` (value = dependency now;
+detail = change, windows, themes, headline). A trend whose data has no bar for
+today (holiday) is skipped. Served by `GET /api/trends/{metric}?days=N`, and used
+as the AI-dependency fallback when Yahoo is down and nothing is cached.
+
+The AI-dependency inputs stay in memory: the 2-year daily history (every day
+before today, ET) is pulled once per ET day, and only today's bar is refetched
+every `AI_DEPENDENCY_REFRESH_SECONDS`.
+
+**Retention.** After each successful write the table is pruned to its window
+(calendar days; 0 = keep forever): `MOVERS_RETENTION_DAYS` (30),
+`HIGHLIGHTS_RETENTION_DAYS` (365), and per metric in `daily_trends`
+`AI_TREND_RETENTION_DAYS` (365). A failed delete is logged and never fails the
+capture.
   Add a read policy before letting the dashboard query history.
 
 ---
@@ -255,6 +277,7 @@ unless noted. Responses are JSON.
 | `GET /api/prediction` | full intraday payload: `status`, `bars_used`, `universe`, `target`, `lead_lag`, `lead_lag_tf`, `score`, `projection`, `attribution`, `confirmation`, `correlation_regime`, `stability`, `hit_rate`, `breadth`, `ai_dependency` | memory, ≤ one poll old | Token |
 | `GET /api/rotation` | rotation flow payload (`session`, `windows`, `asof`, per-window verdicts) | memory, ≤ one poll old | Token |
 | `GET /api/rotation/history?limit=30` | `{"history":[…]}` settled daily backtests | SQLite | Token |
+| `GET /api/trends/{metric}?days=365` | `{"metric", "points":[{date, value, detail}]}` saved end-of-day readings, oldest first (404 for an unregistered metric) | Supabase `daily_trends` | Token |
 | `GET /api/premarket` | `status`, `asof`, `phase`, `minutes_to_open`, `tape{nq,es,asia,europe,breadth_up,cap_breadth_up}`, `open_lean{dir,hist_hit,basis}`, `movers[]` | in-process cache, ≤ 15 min | Token |
 | `GET /api/ai-dependency` | `status`, `dependency_now`, `change`, `change_lookback_days`, `themes[]`, `headline`, history | memory only — the poll loop's copy; never fetches upstream (a cold cache returns `status: warming_up`) | **Open** (landing-page teaser; `Cache-Control: public, max-age=300` when ready) |
 | `POST /api/score` | body `{"signals":{…}}` → `raw_score`, `probability`, `fragility` | computed per call | Token |
@@ -444,7 +467,8 @@ link back to their request.
 | F-12 | ~~Retire the remaining Fly tooling (`deploy_to_cloud.sh` backend path, `fly-*` Make targets, `deploy/fly.toml`, `DEPLOYMENT.md` §10)~~ | `Makefile`, `deploy_to_cloud.sh` | Done 2026-11-30 |
 | F-13 | **Scrub old history.** Early commits still contain real hostnames, a personal email address and session links; removing them needs a history rewrite + force-push, which requires the owner's explicit approval | Security review, 2026-10-12 | Open — needs approval |
 | F-19 | ~~Stay inside the Upstash free tier: keep payload caches in memory, throttle Redis writes to the bar history~~ | Redis plan limit hit, 2026-10-28 — §3.3 | Done 2026-10-28 |
-| F-21 | ~~Intraday state for the current day only (pre-market → after-hours), held in memory; no Redis/Upstash. Stability/hit-rate/decoupling measured within the day; only the AI-dependency read carries across days~~ | Upstash bandwidth notice (7 of 10 GB), 2026-11-30 — §3.3 | Done 2026-11-30 (needs `make be-up`) |
+| F-23 | ~~End-of-day trend save: `daily_trends` (one settled reading per metric per day at 20:00 ET; AI dependency first), `GET /api/trends/{metric}`, AI history pulled once per day with a saved-readings fallback, and retention for every Supabase table (movers 30 d, highlights 365 d, AI trend 365 d)~~ | Owner request, 2026-11-30 — §3.5 | Done 2026-11-30 (apply migration 0004, then `make be-up`) |
+| F-22 | ~~Intraday state for the current day only (pre-market → after-hours), held in memory; no Redis/Upstash. Stability/hit-rate/decoupling measured within the day; only the AI-dependency read carries across days~~ | Upstash bandwidth notice (7 of 10 GB), 2026-11-30 — §3.3 | Done 2026-11-30 (needs `make be-up`) |
 | F-20 | ~~Retry transient frontend API failures: 5 s wait, at most 2 retries, token re-read each time, then log to the console~~ (a 401 burst right after a page load with a stale/refreshing login token) | `src/services/apiRetry.ts`; observed 2026-10-28 | Done 2026-10-28 (needs `make deploy-fe`) |
 | F-21 | ~~Housekeeping from the security review: stop tracking compiled `__pycache__/*.pyc` (they embed local paths) and ignore them; turn off the public API docs by default~~ | Security review, 2026-10-28 | Done 2026-10-28 (old history still contains the .pyc files — see F-13) |
 | F-17 | **Read access to history**: a read-only API endpoint and/or RLS policy so the dashboard (or sibling tools) can query `daily_picture` | Follow-on to F-16 | Open — proposed |

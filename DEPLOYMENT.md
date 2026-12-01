@@ -104,6 +104,8 @@ All four copies are gitignored. They have distinct jobs:
 2. Apply the migrations in order via **SQL Editor**:
    - `supabase/migrations/0001_profiles.sql`
    - `supabase/migrations/0002_alerts.sql`
+   - `supabase/migrations/0003_daily_picture.sql`
+   - `supabase/migrations/0004_daily_trends.sql`
 3. From **Settings → API**, copy:
    - **Project URL** → `SUPABASE_URL` (backend) and `VITE_SUPABASE_URL` (frontend)
    - **anon public key** → `VITE_SUPABASE_ANON_KEY` (frontend)

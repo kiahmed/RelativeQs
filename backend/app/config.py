@@ -242,6 +242,14 @@ class Settings:
     DAILY_CAPTURE_ENABLED: bool = os.getenv("DAILY_CAPTURE_ENABLED", "true").lower() == "true"
     OVERNIGHT_CAPTURE_TIME: str = os.getenv("OVERNIGHT_CAPTURE_TIME", "09:28")
     HIGHLIGHTS_CAPTURE_TIME: str = os.getenv("HIGHLIGHTS_CAPTURE_TIME", "10:05")
+    # End-of-day save of the settled daily trends (table daily_trends). Daily
+    # bars settle at the 16:00 close; 20:00 is after all US trading stops.
+    EOD_CAPTURE_TIME: str = os.getenv("EOD_CAPTURE_TIME", "20:00")
+    # Retention in calendar days: after each successful save, that table's rows
+    # with an older trade_date are deleted. 0 = keep forever.
+    MOVERS_RETENTION_DAYS: int = _env_int("MOVERS_RETENTION_DAYS", 30)
+    HIGHLIGHTS_RETENTION_DAYS: int = _env_int("HIGHLIGHTS_RETENTION_DAYS", 365)
+    AI_TREND_RETENTION_DAYS: int = _env_int("AI_TREND_RETENTION_DAYS", 365)
 
     # --- Backend access control ---
     # Static bearer token for server-to-server callers (e.g. EdgeLane/Simmer).
