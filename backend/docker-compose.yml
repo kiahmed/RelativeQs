@@ -16,9 +16,9 @@ services:
     # this — it reaches the app over the compose network.
     ports:
       - "127.0.0.1:8001:8000"
-    # Runtime config, including REDIS_URL -> the managed Upstash instance, so a
-    # local run picks up the snapshot/bars keys. This backend is a SINGLETON
-    # poller: run ONE at a time, or two writers will clobber `bars:<date>`.
+    # Runtime config. The day's bars and latest payloads live in process
+    # memory; nothing is written to Redis by default, so REDIS_URL is optional.
+    # This backend is a SINGLETON poller: run ONE at a time.
     env_file:
       - .env
     # No bind mount: this used to be `volumes: [./:/app]` for edit-without-
