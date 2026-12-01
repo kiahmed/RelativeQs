@@ -319,12 +319,15 @@ TrendResult = Any  # Tuple[Optional[float], Dict[str, Any]] | "retry" | "skip"
 
 
 async def ai_dependency_trend(market, trade_date: date) -> TrendResult:
-    """Settled AI-dependency reading for ``trade_date`` (after the close)."""
-    ai = await market.fetch_ai_dependency(force=True)
-    if not ai or ai.get("status") != "ok":
+    """Settled AI-dependency reading for ``trade_date`` (after the close).
+    Only a value computed on this call from a complete set of today's closes
+    counts; a cached or saved fallback (provider down) or an incomplete bar
+    means "retry", never a saved value or a final skip."""
+    ai = await market.fetch_ai_dependency(force=True, fresh_only=True)
+    if not ai or ai.get("status") != "ok" or ai.get("source") == "saved":
         return "retry"
     if ai.get("asof") != trade_date.isoformat():
-        # no daily bar for today (holiday) — don't file another day's value
+        # fresh compute, but no daily bar for today: a market holiday
         logger.info("[CAPTURE] eod: ai_dependency asof %s is not %s — skipping",
                     ai.get("asof"), trade_date)
         return "skip"

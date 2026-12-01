@@ -90,16 +90,16 @@ AI_OK = {"status": "ok", "asof": "2026-10-13", "dependency_now": 0.42, "change":
 
 
 class FakeMarket:
-    def __init__(self, board, ai=None):
+    def __init__(self, board, ai="default"):
         self.board = board
-        self.ai = AI_OK if ai is None else ai
-        self.ai_force = []
+        self.ai = AI_OK if ai == "default" else ai
+        self.ai_calls = []
 
     async def fetch_premarket_board(self, force=False):
         return self.board
 
-    async def fetch_ai_dependency(self, force=False):
-        self.ai_force.append(force)
+    async def fetch_ai_dependency(self, force=False, fresh_only=False):
+        self.ai_calls.append((force, fresh_only))
         return self.ai
 
 
@@ -110,7 +110,7 @@ def _supabase(monkeypatch):
     monkeypatch.setattr(settings, "DAILY_CAPTURE_ENABLED", True)
 
 
-def make(board=BOARD, ok=True, now=None, ai=None, prune_ok=True):
+def make(board=BOARD, ok=True, now=None, ai="default", prune_ok=True):
     calls, pruned, written = [], [], []
 
     async def writer(table, rows, conflict):
@@ -234,7 +234,7 @@ def test_eod_saves_settled_ai_reading_and_prunes_that_metric(monkeypatch):
     assert row["metric"] == "ai_dependency" and row["trade_date"] == "2026-10-13"
     assert row["value"] == 0.42 and row["detail"]["change"] == 0.03
     assert row["detail"]["themes"] == [{"key": "memory"}]
-    assert cap.market.ai_force == [True]       # fresh, settled read at 20:00
+    assert cap.market.ai_calls == [(True, True)]   # forced, fresh-only read at 20:00
     assert cap.pruned == [("daily_trends", date(2025, 10, 13), {"metric": "ai_dependency"})]
     assert cap._state[f"{TD}:eod"] == "done"
 
@@ -243,6 +243,21 @@ def test_eod_holiday_is_skipped_not_filed_under_today():
     cap, calls = make(now=et(20, 0), ai=dict(AI_OK, asof="2026-10-12"))
     run_ticks(cap, PRED, ROT, {})
     assert calls == [] and cap._state[f"{TD}:eod"] == "skipped"
+
+
+def test_eod_provider_down_retries_instead_of_saving_a_stale_value():
+    # (a) fetch_ai_dependency(fresh_only=True) returns None when it could only
+    # serve the cached intraday value -> retry, nothing written
+    cap, calls = make(now=et(20, 0), ai=None)
+    run_ticks(cap, PRED, ROT, {})
+    assert calls == [] and f"{TD}:eod" not in cap._state
+
+
+def test_eod_saved_fallback_is_retried_not_skipped():
+    # (b) a saved-readings payload (yesterday's asof) must not end the day as "skip"
+    cap, calls = make(now=et(20, 0), ai=dict(AI_OK, asof="2026-10-12", source="saved"))
+    run_ticks(cap, PRED, ROT, {})
+    assert calls == [] and f"{TD}:eod" not in cap._state
 
 
 def test_eod_retries_until_the_trend_is_ready():

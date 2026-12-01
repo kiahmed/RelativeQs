@@ -41,7 +41,9 @@ def market(monkeypatch):
         self.calls.append((period, interval))
         if getattr(self, "fail", False):
             raise RuntimeError("yahoo down")
-        return frame if period != "5d" else frame.tail(5)
+        if period == "5d":
+            return getattr(self, "recent", None) if hasattr(self, "recent") else frame.tail(5)
+        return frame
 
     monkeypatch.setattr(MarketDataService, "_download_intraday_history", fake_download)
     return svc
@@ -99,3 +101,51 @@ def test_warming_up_when_provider_down_and_nothing_saved(market, monkeypatch):
         return []
     monkeypatch.setattr(trend_store, "load_trend", none)
     assert asyncio.run(market.fetch_ai_dependency(force=True))["status"] == "warming_up"
+
+
+def test_saved_lookup_is_throttled_while_provider_down(market, monkeypatch):
+    market.fail = True
+    looked = []
+
+    async def none(metric, since=None):
+        looked.append(metric)
+        return []
+    monkeypatch.setattr(trend_store, "load_trend", none)
+    for _ in range(3):                                  # three poll cycles
+        asyncio.run(market.fetch_ai_dependency(force=True))
+    assert looked == ["ai_dependency"]
+
+
+# --- fresh_only (the 20:00 ET end-of-day save) ---------------------------------
+def test_fresh_only_returns_a_fresh_complete_compute(market):
+    out = asyncio.run(market.fetch_ai_dependency(force=True, fresh_only=True))
+    assert out["status"] == "ok" and out["asof"] == _today().isoformat()
+
+
+def test_fresh_only_is_none_when_only_the_cache_is_available(market):
+    asyncio.run(market.fetch_ai_dependency(force=True))   # intraday value cached
+    market.fail = True
+    assert asyncio.run(market.fetch_ai_dependency(force=True, fresh_only=True)) is None
+    assert market.cached_ai_dependency()["status"] == "ok"  # normal callers still served
+
+
+def test_fresh_only_is_none_when_only_saved_readings_exist(market, monkeypatch):
+    market.fail = True
+
+    async def saved(metric, since=None):
+        return [{"trade_date": "2026-11-27", "value": 0.4, "detail": {}}]
+    monkeypatch.setattr(trend_store, "load_trend", saved)
+    assert asyncio.run(market.fetch_ai_dependency(force=True, fresh_only=True)) is None
+    assert market.cached_ai_dependency()["source"] == "saved"
+
+
+def test_incomplete_today_bar_is_dropped_not_read_as_a_flat_move(market):
+    asyncio.run(market.fetch_ai_dependency(force=True))   # history pulled
+    recent = market._ai_hist.tail(4)
+    today_row = pd.DataFrame([market._ai_hist.iloc[-1] * 1.01],
+                             index=pd.DatetimeIndex([pd.Timestamp(_today())]))
+    today_row.iloc[0, 0] = np.nan                          # one symbol missing today
+    market.recent = pd.concat([recent, today_row])
+    out = asyncio.run(market.fetch_ai_dependency(force=True))
+    assert out["asof"] < _today().isoformat()              # today excluded
+    assert asyncio.run(market.fetch_ai_dependency(force=True, fresh_only=True)) is None

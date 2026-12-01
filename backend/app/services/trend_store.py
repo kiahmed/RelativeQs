@@ -61,14 +61,19 @@ async def prune(table: str, before: date,
         return False, type(exc).__name__
 
 
+MAX_TREND_ROWS = 1000   # PostgREST's default max-rows; we ask for the NEWEST rows
+
+
 async def load_trend(metric: str, since: Optional[date] = None) -> List[Dict[str, Any]]:
     """Saved readings for ``metric``, oldest first:
     [{"trade_date": "YYYY-MM-DD", "value": float|None, "detail": {...}|None}, ...].
-    Empty on any error (callers treat saved history as best-effort)."""
+    At most the newest MAX_TREND_ROWS (fetched newest-first, then reversed, so
+    the server's row cap can never hide the latest reading). Empty on any
+    error (callers treat saved history as best-effort)."""
     if not _configured():
         return []
     params = {"select": "trade_date,value,detail", "metric": f"eq.{metric}",
-              "order": "trade_date.asc"}
+              "order": "trade_date.desc", "limit": str(MAX_TREND_ROWS)}
     if since is not None:
         params["trade_date"] = f"gte.{since.isoformat()}"
     try:
@@ -79,7 +84,7 @@ async def load_trend(metric: str, since: Optional[date] = None) -> List[Dict[str
                     logger.warning("[TRENDS] load %s failed: HTTP %s", metric, resp.status)
                     return []
                 rows = await resp.json()
-                return rows if isinstance(rows, list) else []
+                return list(reversed(rows)) if isinstance(rows, list) else []
     except Exception as exc:
         logger.warning("[TRENDS] load %s failed: %s", metric, type(exc).__name__)
         return []

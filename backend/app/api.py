@@ -103,7 +103,7 @@ async def trend_history(metric: str, days: Optional[int] = 365):
     known = {t["metric"] for t in TRENDS}
     if metric not in known:
         raise HTTPException(status_code=404, detail=f"unknown trend '{metric}'")
-    days = max(1, min(int(days or 365), 3650))
+    days = max(1, min(365 if days is None else int(days), 3650))
     since = (datetime.now(ZoneInfo("America/New_York")).date() - timedelta(days=days))
     logger.info("[API] GET /trends/%s days=%s", metric, days)
     rows = await trend_store.load_trend(metric, since=since)

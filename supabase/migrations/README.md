@@ -25,4 +25,6 @@ re-run if you're unsure whether it was applied.
 
 Retention: the backend deletes rows older than `MOVERS_RETENTION_DAYS` (30),
 `HIGHLIGHTS_RETENTION_DAYS` (365) and, per metric, `AI_TREND_RETENTION_DAYS`
-(365) after each successful save.
+(365) after each successful save. Because movers are kept for a shorter time
+than highlights, `daily_picture` rows older than 30 days show
+`overnight_movers = []` (it is a left join); that is intended.

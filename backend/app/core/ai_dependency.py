@@ -300,7 +300,7 @@ class AIDependencyEngine:
             return self._empty("warming_up")
 
         closes = closes.sort_index()
-        rets = closes.pct_change()
+        rets = closes.pct_change(fill_method=None)   # a gap is a gap, never a 0% move
         target_ret = rets[self.target]
 
         comp = self._composite_returns(rets.drop(columns=[self.target], errors="ignore"))

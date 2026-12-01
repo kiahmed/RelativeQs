@@ -6,7 +6,7 @@ import time
 import json
 import logging
 from datetime import datetime, timezone
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -71,6 +71,7 @@ class MarketDataService:
         self._ai_dep_fetched: float = 0.0
         self._ai_hist: Optional[pd.DataFrame] = None
         self._ai_hist_day: Optional[str] = None
+        self._ai_saved_tried: float = float("-inf")   # last saved-readings lookup
         # Per-timeframe lead/lag streak state {tf: {symbol, lag_minutes, count,
         # confirmed, window_end}} — promotes a lead only after it recurs on N
         # consecutive new bars (see LEAD_LAG_STREAK_MIN).
@@ -565,36 +566,52 @@ class MarketDataService:
         """Placeholder served before the poll loop has warmed the index."""
         return AIDependencyEngine()._empty("warming_up")
 
-    async def fetch_ai_dependency(self, force: bool = False) -> Dict[str, Any]:
+    async def fetch_ai_dependency(self, force: bool = False,
+                                  fresh_only: bool = False) -> Optional[Dict[str, Any]]:
         """AI-capex dependency index (structural, daily). Cached in-process and
         only recomputed every AI_DEPENDENCY_REFRESH_SECONDS — it is a slow daily
-        metric and must never be tied to the intraday poll cadence or thesis."""
+        metric and must never be tied to the intraday poll cadence or thesis.
+
+        ``fresh_only`` (the end-of-day save): return a payload only when it was
+        computed on THIS call from a complete set of today's closes; None
+        otherwise (provider down, cached/saved fallback, or an incomplete
+        today bar), so the caller retries instead of saving a stale value."""
         engine = AIDependencyEngine()
         if not getattr(settings, "AI_DEPENDENCY_ENABLED", True):
-            return engine._empty("no_data")
+            return None if fresh_only else engine._empty("no_data")
 
         now = time.monotonic()
-        if (not force and self._ai_dep_cache is not None
+        if (not force and not fresh_only and self._ai_dep_cache is not None
                 and now - self._ai_dep_fetched < settings.AI_DEPENDENCY_REFRESH_SECONDS):
             return self._ai_dep_cache
 
-        closes = await self._ai_daily_closes(engine.all_symbols())
-        if closes is None:
+        got = await self._ai_daily_closes(engine.all_symbols())
+        if got is None:
             # Yahoo failed: serve the last good value, else the saved daily
-            # readings (Supabase daily_trends), else "warming up".
-            if self._ai_dep_cache is None:
+            # readings (Supabase daily_trends; looked up at most once per
+            # refresh interval), else "warming up".
+            refresh = settings.AI_DEPENDENCY_REFRESH_SECONDS
+            if self._ai_dep_cache is None and now - self._ai_saved_tried >= refresh:
+                self._ai_saved_tried = now
                 self._ai_dep_cache = await self._ai_dependency_from_saved(engine)
+            if fresh_only:
+                return None
             return self._ai_dep_cache or engine._empty("warming_up")
 
+        closes, today_complete = got
         result = engine.compute(closes)
         self._ai_dep_cache = result
         self._ai_dep_fetched = now
+        if fresh_only and not today_complete:
+            return None
         return result
 
-    async def _ai_daily_closes(self, symbols: List[str]) -> Optional[pd.DataFrame]:
+    async def _ai_daily_closes(self, symbols: List[str]) -> Optional[Tuple[pd.DataFrame, bool]]:
         """Daily closes for the AI basket: the history before today (ET), pulled
-        once per ET day, plus today's bar from a small 5-day pull. None when
-        the provider fails."""
+        once per ET day, plus today's bar from a small 5-day pull. Returns
+        (closes, today_complete), or None when the provider fails. When today's
+        bar is present but malformed or missing a symbol, it is dropped (closes
+        end yesterday) and today_complete is False."""
         today = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
 
         def _usable(df) -> bool:
@@ -630,7 +647,20 @@ class MarketDataService:
         except Exception:
             logger.exception("[AIDEP] daily fetch failed")
             return None
-        return pd.concat([self._ai_hist, today_rows]).sort_index()
+
+        hist = self._ai_hist
+        if today_rows.empty:
+            return hist, True          # no bar for today yet (pre-open / holiday)
+        # every symbol that closed on the last history day must close today too;
+        # a gap would otherwise read as a 0% move and skew today's R²
+        expected = [c for c in hist.columns if pd.notna(hist.iloc[-1][c])] if len(hist) else []
+        row = today_rows.iloc[-1]
+        missing = [c for c in expected if c not in today_rows.columns or pd.isna(row[c])]
+        if len(today_rows) > 1 or missing:
+            logger.warning("[AIDEP] today's bar incomplete (rows=%d, missing=%s) — using history only",
+                           len(today_rows), missing)
+            return hist, False
+        return pd.concat([hist, today_rows]).sort_index(), True
 
     async def _ai_dependency_from_saved(self, engine) -> Optional[Dict[str, Any]]:
         """Rebuild the AI-dependency payload from the saved end-of-day readings
