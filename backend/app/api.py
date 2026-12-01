@@ -1,4 +1,5 @@
 from fastapi import APIRouter, HTTPException, Depends, Response
+import asyncio
 import os
 import logging
 from datetime import datetime, timedelta
@@ -19,10 +20,34 @@ public_router = APIRouter()
 logger = logging.getLogger(__name__)
 
 provider_mode = settings.DATA_PROVIDER or os.getenv("DATA_PROVIDER", "mock")
+# THE one MarketDataService of the process: backend.main's poll loop and daily
+# capture import it, so the routes share the loop's caches (AI history, daily
+# bars, premarket board, lead/lag streaks) instead of refetching on their own.
 market = MarketDataService(mode=provider_mode)
 engine = ScoreEngine()
 cache = MemoryCache()
 rotation_store = RotationStore()
+# On-demand computes (a cache miss before the first poll cycle lands) run one
+# at a time, so a burst of requests can't stampede the provider.
+_ondemand_lock = asyncio.Lock()
+_ONDEMAND_TTL = 60
+
+
+async def _cached_or_compute(key: str, compute, label: str):
+    """Serve the poll loop's payload; on a miss compute it once (single-flight)
+    and cache it briefly so requests queued behind the lock reuse it."""
+    hit = await cache.get(key)
+    if hit:
+        return hit
+    async with _ondemand_lock:
+        hit = await cache.get(key)   # filled by the loop or an earlier request
+        if hit:
+            return hit
+        logger.info("[API] %s cache miss — computing on demand", label)
+        result = await compute()
+        if result:
+            await cache.set(key, result, expire=_ONDEMAND_TTL)
+        return result
 
 @public_router.get("/health")
 async def health():
@@ -35,15 +60,8 @@ async def health():
 async def snapshot():
     logger.info("[API] GET /snapshot")
     # Served from the in-memory cache the background poll loop keeps fresh; only
-    # compute on demand if the cache is empty (loop not started yet).
-    snap = await cache.get(SNAPSHOT_KEY)
-    if snap:
-        logger.info("[API] Snapshot served from cache (timestamp=%s)", snap.get("timestamp"))
-        return snap
-    logger.info("[API] Snapshot cache miss — computing on demand")
-    snap = await market.fetch_snapshot()
-    logger.info("[API] Snapshot retrieved with %d signals", len(snap.get("signals", {})))
-    return snap
+    # computed on demand (single-flight) before the first cycle lands.
+    return await _cached_or_compute(SNAPSHOT_KEY, market.fetch_snapshot, "Snapshot")
 
 @router.get("/qqq-score")
 async def qqq_score(interval: Optional[str] = "1d", period: Optional[str] = "2y"):
@@ -64,15 +82,8 @@ async def qqq_score(interval: Optional[str] = "1d", period: Optional[str] = "2y"
 async def prediction():
     logger.info("[API] GET /prediction")
     # Served from the in-memory cache the background poll loop keeps fresh; only
-    # compute on demand if the cache is empty (loop not started yet).
-    cached = await cache.get(PREDICTION_KEY)
-    if cached:
-        logger.info("[API] Prediction served from cache (status=%s)", cached.get("status"))
-        return cached
-    logger.info("[API] Prediction cache miss — computing on demand")
-    pred = await market.fetch_prediction()
-    logger.info("[API] Prediction computed (status=%s)", pred.get("status"))
-    return pred
+    # computed on demand (single-flight) before the first cycle lands.
+    return await _cached_or_compute(PREDICTION_KEY, market.fetch_prediction, "Prediction")
 
 
 @router.get("/rotation")
@@ -80,12 +91,7 @@ async def rotation():
     """Cross-sector rotation flow (1m). Served from the in-memory cache the poll loop
     keeps fresh; computed on demand only when the cache is cold."""
     logger.info("[API] GET /rotation")
-    cached = await cache.get(ROTATION_KEY)
-    if cached:
-        logger.info("[API] Rotation served from cache (session=%s)", cached.get("session"))
-        return cached
-    logger.info("[API] Rotation cache miss — computing on demand")
-    return await market.fetch_rotation()
+    return await _cached_or_compute(ROTATION_KEY, market.fetch_rotation, "Rotation")
 
 
 @router.get("/rotation/history")

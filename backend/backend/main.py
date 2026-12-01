@@ -25,10 +25,9 @@ logger = logging.getLogger(__name__)
 print(f"DATA_PROVIDER environment value: {os.getenv('DATA_PROVIDER')}")
 print(f"ALPHAVANTAGE_KEY present: {'ALPHAVANTAGE_KEY' in os.environ and bool(os.environ.get('ALPHAVANTAGE_KEY'))}")
 
-from app.api import router, public_router
+from app.api import router, public_router, market
 from app.billing import router as billing_router
 from app.ws_manager import WSManager
-from app.services.market_data import MarketDataService
 from app.config import settings
 from app import alerts, auth
 from app.daily_capture import DailyCapture
@@ -71,9 +70,9 @@ app.include_router(public_router, prefix="/api")
 app.include_router(router, prefix="/api", dependencies=[Depends(auth.require_api_access)])
 app.include_router(billing_router, prefix="/api")
 
-provider_mode = os.getenv("DATA_PROVIDER", "mock")
-print(f"Using data provider mode: {provider_mode}")
-market = MarketDataService(mode=provider_mode)
+# `market` (imported above) is the process's single MarketDataService, shared
+# with the API routes so on-demand reads reuse the poll loop's caches.
+print(f"Using data provider mode: {market.mode}")
 
 ws_manager = WSManager()
 daily_capture = DailyCapture(market)
@@ -137,9 +136,11 @@ async def _poll_and_broadcast():
     # so the engines see the whole day, not just one fetch. Nothing carries over
     # to the next day.
     history_store = IntradayHistoryStore()
-    # Keep the cached payloads alive a few cycles longer than the poll interval
-    # so one slow/failed fetch doesn't leave the API serving an empty cache.
-    cache_ttl = max(int(settings.POLL_INTERVAL_SECONDS) * 3, 60)
+    # Keep the cached payloads alive well past the poll interval (10 min): a
+    # slow Yahoo cycle (often > 90 s) must not empty the cache and push API
+    # requests into on-demand computes at the worst moment. Each payload
+    # carries its own timestamp, and every successful cycle overwrites it.
+    cache_ttl = max(int(settings.POLL_INTERVAL_SECONDS) * 20, 600)
     cycle = 0
 
     logger.info("[POLL] background loop started (interval=%ss)", settings.POLL_INTERVAL_SECONDS)
