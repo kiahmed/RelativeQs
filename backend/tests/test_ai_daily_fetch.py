@@ -158,6 +158,36 @@ def test_history_pull_missing_the_target_is_not_kept(market, monkeypatch):
     assert market.calls == [("2y", "1d"), ("2y", "1d")]   # retried the full pull
 
 
+def test_history_pull_missing_a_basket_member_is_not_kept(market, monkeypatch):
+    # reviewer repro: a non-target member (AIPO) dropped from the 2y pull while
+    # the 5d pull is complete must not be cached or saved at 20:00
+    good = _closes(AIDependencyEngine().all_symbols())
+    bad = good.drop(columns=["AIPO"])
+
+    def dropped(self, syms, period="7d", interval="1m", prepost=None):
+        self.calls.append((period, interval))
+        return bad if period != "5d" else good.tail(5)
+    monkeypatch.setattr(MarketDataService, "_download_intraday_history", dropped)
+
+    assert asyncio.run(market.fetch_ai_dependency(force=True, fresh_only=True)) is None
+    assert market._ai_hist is None
+
+
+def test_young_member_with_short_history_is_accepted(market, monkeypatch):
+    # a recently listed member: NaN early on, but it closed on the last day
+    good = _closes(AIDependencyEngine().all_symbols())
+    young = good.copy()
+    young.iloc[:300, young.columns.get_loc("AIPO")] = np.nan
+
+    def short(self, syms, period="7d", interval="1m", prepost=None):
+        self.calls.append((period, interval))
+        return young if period != "5d" else young.tail(5)
+    monkeypatch.setattr(MarketDataService, "_download_intraday_history", short)
+
+    out = asyncio.run(market.fetch_ai_dependency(force=True, fresh_only=True))
+    assert out is not None and out["status"] == "ok" and market._ai_hist is not None
+
+
 def test_degraded_compute_never_replaces_a_good_value(market, monkeypatch):
     good = asyncio.run(market.fetch_ai_dependency(force=True))
     from app.core import ai_dependency as aid

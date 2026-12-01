@@ -650,6 +650,14 @@ class MarketDataService:
                                    filled, len(full), target)
                     return None
                 hist, today_rows = _split(full.sort_index())
+                # every basket member must have closed on the last history day,
+                # else Yahoo dropped it from this batch (last-row presence, not a
+                # fill ratio, so a recently listed member isn't rejected forever)
+                lost = ([s for s in symbols if s not in hist.columns or pd.isna(hist.iloc[-1][s])]
+                        if len(hist) else list(symbols))
+                if lost:
+                    logger.warning("[AIDEP] history pull missing %s on its last day — rejecting", lost)
+                    return None
                 self._ai_hist, self._ai_hist_day = hist, today
                 logger.info("[AIDEP] daily history refreshed: %d days before %s", len(hist), today)
             else:
