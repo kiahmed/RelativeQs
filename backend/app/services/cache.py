@@ -1,29 +1,27 @@
 """
-Two-tier cache: an in-process store for everything, Redis only for what must
-survive a restart.
+Two-tier cache: an in-process store for everything, Redis only for keys you
+opt in to persisting.
 
 Why: the backend is ONE process (the poll loop and the API share it), so the
-latest snapshot / score / prediction / rotation payloads and the 5-day price
-cache never needed to live in Redis — keeping them there cost thousands of
-commands and ~GB of traffic a day and blew through a managed plan's quota
-(Upstash free tier: 500K commands + 10 GB bandwidth per month).
+latest snapshot / score / prediction / rotation payloads and the price cache
+never needed to live in Redis — keeping them there cost thousands of commands
+and ~GB of traffic a day and blew through a managed plan's quota (Upstash free
+tier: 500K commands + 10 GB bandwidth per month). The intraday bar history is
+not a cache key at all: ``IntradayHistoryStore`` holds the current trading day
+in memory and drops it when the next day starts.
 
 Policy
   * Every key is held in memory (JSON text, so callers still get a fresh copy
     on each ``get``) with its TTL.
-  * Only keys starting with ``REDIS_PERSIST_PREFIXES`` (default ``bars:`` — the
-    per-day 1-minute bar history that feeds the cross-day signals) are also
-    written to Redis. Those writes are throttled to one per key per
+  * Only keys starting with ``REDIS_PERSIST_PREFIXES`` are also written to
+    Redis. The default is empty: nothing is written and Redis is never
+    touched. Opted-in writes are throttled to one per key per
     ``REDIS_FLUSH_SECONDS`` (default 300 s); ``flush_dirty()`` pushes the
     remainder on shutdown.
   * A persisted key is read from Redis at most once per hour (and a missing
     key is remembered for 5 minutes), then served from memory.
   * Redis is best-effort: if it is down or over quota, the in-memory tier keeps
     working and nothing raises.
-
-Redis schema (all there is): ``bars:<ET date>`` -> JSON
-``{ISO timestamp: {symbol: close}}``, TTL = HISTORY_RETENTION_DAYS. Redis has no
-tables to create; the keys appear on the first flush.
 """
 
 import asyncio
@@ -42,7 +40,7 @@ except Exception:
 REDIS_URL = os.getenv("REDIS_URL", "redis://127.0.0.1:6379/0")
 # Comma-separated key prefixes that are also persisted to Redis.
 REDIS_PERSIST_PREFIXES: Tuple[str, ...] = tuple(
-    p.strip() for p in os.getenv("REDIS_PERSIST_PREFIXES", "bars:").split(",") if p.strip()
+    p.strip() for p in os.getenv("REDIS_PERSIST_PREFIXES", "").split(",") if p.strip()
 )
 # Minimum seconds between Redis writes of the same key.
 REDIS_FLUSH_SECONDS: float = float(os.getenv("REDIS_FLUSH_SECONDS", "300"))

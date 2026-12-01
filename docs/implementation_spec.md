@@ -61,7 +61,7 @@ machine behind a Cloudflare tunnel; see `DEPLOYMENT.md`).
 | FR-4 | Composite intraday score + probability-up, and a short-horizon projection (default 15 min) | `core/intraday_score.py`, `core/projection.py` | Implemented |
 | FR-5 | Confirmation gate: do enough non-leader names agree with the leader's direction | `core/confirmation.py` | Implemented |
 | FR-6 | Driver attribution: which tracked engines are carrying QQQ's move | `core/attribution.py` | Implemented |
-| FR-7 | Cross-day stability / tradeability verdict for the current leader | `core/stability.py` | Implemented |
+| FR-7 | Intraday stability / tradeability verdict for the current leader (2-hour windows of today's session) | `core/stability.py` | Implemented |
 | FR-8 | Leader hit-rate: when the leader moves, how often QQQ follows over 5/15/30 min | `core/hit_rate.py` | Implemented |
 | FR-9 | Correlation regime: coupled vs fragmenting over a short trailing window | `core/correlation_regime.py` | Implemented |
 | FR-10 | Nasdaq-100 breadth, equal-weight and cap-weight, with divergence | `core/breadth.py`, `services/holdings.py` | Implemented |
@@ -126,16 +126,23 @@ One failed cycle is logged and skipped; it does not stop the loop.
 
 The backend is one process, so `RedisCache` is a **two-tier cache**
 (`app/services/cache.py`): everything lives in process memory with its TTL, and
-only the per-day bar history is also written to Redis. This keeps a managed
-free plan (Upstash: 500K commands and 10 GB bandwidth per month, 250 MB data)
-well inside its limits — the previous design rewrote every payload to Redis
-each cycle and exhausted the plan.
+by default **nothing** is written to Redis (`REDIS_PERSIST_PREFIXES` is empty).
+Earlier designs rewrote every payload, and later a 7-day bar history, to Redis
+and used up a managed free plan (Upstash: 500K commands and 10 GB bandwidth
+per month).
+
+**Only the AI-dependency read carries across days.** All intraday state (1m
+bars, lead/lag, stability, hit-rate, decoupling) covers the current trading
+day only, from 04:00 ET pre-market through the regular session to 20:00 ET
+after-hours. "The day" is the ET date of the newest bar, so overnight and over
+a weekend the last session (with its after-hours) is still shown until the
+next pre-market starts.
 
 | Store | Holds | Where | Lifetime |
 |---|---|---|---|
 | `snapshot:latest`, `qqq_score:latest`, `prediction:latest`, `rotation:latest` | Latest payload per endpoint | **memory only** | TTL = `max(3 × POLL_INTERVAL, 60 s)` (90 s) |
 | `history:yahoo:1m:…` | 5-day 1-minute price pull | **memory only** | `CACHE_TTL_SECONDS` (300 s) |
-| `bars:<ET date>` (`IntradayHistoryStore`) | The day's accumulated 1-minute bars: JSON `{ISO timestamp: {symbol: close}}` | memory **+ Redis** | `HISTORY_RETENTION_DAYS` (7 d) |
+| `IntradayHistoryStore` | The current trading day's accumulated 1-minute bars (pre-market → after-hours) | **memory only** | until the next day's first bar; rebuilt by the next fetch after a restart |
 | In-process pre-market cache | Overnight board | memory | `PREMARKET_REFRESH_SECONDS` (900 s) |
 | In-process AI-dependency cache | Daily-bar index | memory | `AI_DEPENDENCY_REFRESH_SECONDS` (3600 s) |
 | SQLite `rotation.db` | One settled rotation backtest per date | container disk (lost on rebuild) | until rebuild |
@@ -143,22 +150,18 @@ each cycle and exhausted the plan.
 
 Redis rules:
 
-- **Writes** to `bars:*` are throttled to one per key per `REDIS_FLUSH_SECONDS`
-  (300 s); the latest value is flushed on shutdown. A crash loses at most ~5 min
-  of bars, which the provider backfill refills.
-- **Reads** of `bars:*` hit Redis at most once per hour per key (a missing key is
-  remembered for 5 min), then come from memory.
+- **Default: no Redis traffic.** `REDIS_URL` can be left unset.
+- **Opt-in** (`REDIS_PERSIST_PREFIXES=snapshot:,…`): writes to a matching key
+  are throttled to one per key per `REDIS_FLUSH_SECONDS` (300 s) and flushed on
+  shutdown; reads hit Redis at most once per hour per key (a miss is remembered
+  for 5 min), then come from memory. Before opting in, check the payload size ×
+  write rate against the plan's bandwidth.
 - **Redis is best-effort.** Down, over quota, or a malformed `REDIS_URL` → the app
   runs memory-only; nothing raises.
-- **Budget:** roughly 300 commands/day (~10K/month) and 1–2 GB/month of
-  bandwidth, versus 500K and 10 GB on the free plan. Redis "schema" is just the
-  `bars:<date>` keys; they appear on the first flush, and a cold instance is
-  re-seeded from Yahoo (`HISTORY_BACKFILL_*`).
-- Data lost with Redis: nothing permanent. Everything in it is rebuilt from the
-  provider; the permanent history is in Supabase.
+- Nothing permanent lives in Redis; the permanent history is in Supabase.
 
-**Singleton rule:** run exactly one backend per Redis database. Two processes
-would each hold their own memory tier and overwrite each other's `bars:<date>`.
+**Singleton rule:** run exactly one backend. The poll loop and the API share
+the process memory that holds the day's bars and the latest payloads.
 
 API handlers read the in-memory payloads; only on a **miss** (just after a
 restart, before the first poll cycle completes) do they compute on demand

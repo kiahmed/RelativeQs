@@ -1,4 +1,5 @@
-"""Two-tier cache: memory for everything, throttled Redis only for bars:<date>."""
+"""Two-tier cache: memory for everything, throttled Redis only for opted-in
+prefixes (none by default; the tests opt in to a sample "bars:" prefix)."""
 import asyncio
 
 import pytest
@@ -142,8 +143,19 @@ def test_redis_down_does_not_break_the_cache(rc, monkeypatch):
     run(go())
 
 
+def test_nothing_is_persisted_by_default():
+    """Default config: no key goes to Redis, so a managed plan sees no traffic."""
+    import os
+    if os.getenv("REDIS_PERSIST_PREFIXES"):
+        pytest.skip("REDIS_PERSIST_PREFIXES is set in this environment")
+    assert cache_mod.REDIS_PERSIST_PREFIXES == ()
+    for key in ("bars:2026-06-02", "snapshot:latest", "prediction:latest"):
+        assert not RedisCache._persists(key)
+
+
 def test_malformed_redis_url_degrades_to_memory_only(monkeypatch):
     RedisCache._local.clear(); RedisCache._url_error_logged = False
+    monkeypatch.setattr(cache_mod, "REDIS_PERSIST_PREFIXES", ("bars:",))
     c = RedisCache(url="redis-cli --tls -u redis://default:pw@host:6379")
     assert RedisCache._persists("bars:d")
 

@@ -22,6 +22,7 @@ from app.core.confirmation import ConfirmationGate
 from app.core.correlation_regime import CorrelationRegimeEngine
 from app.core.stability import StabilityEngine
 from app.core.hit_rate import HitRateEngine
+from app.services.history_store import et_dates
 from app.core.breadth import BreadthEngine
 from app.core.ai_dependency import AIDependencyEngine
 from app.core.premarket import PremarketBoard
@@ -450,77 +451,41 @@ class MarketDataService:
             self._last_yahoo_params = (period, interval)
         return df
 
-    def _split_bars_by_et_date(self, bars: pd.DataFrame) -> Dict[str, pd.DataFrame]:
-        """Group a multi-day 1m frame into {ET-date: sub-frame} so each day can be
-        seeded under its own history-store key."""
+    @staticmethod
+    def _latest_day(bars: Optional[pd.DataFrame]) -> Optional[pd.DataFrame]:
+        """Only the bars from the newest ET date in ``bars`` (pre-market through
+        after-hours of that day)."""
         if bars is None or getattr(bars, "empty", True):
-            return {}
-        idx = bars.index
+            return bars
         try:
-            et_idx = idx.tz_convert(ZoneInfo("America/New_York")) if idx.tz is not None else idx
-        except (AttributeError, TypeError):
-            et_idx = idx
-        labels = [pd.Timestamp(ts).strftime("%Y-%m-%d") for ts in et_idx]
-        groups: Dict[str, pd.DataFrame] = {}
-        for label in sorted(set(labels)):
-            mask = [l == label for l in labels]
-            groups[label] = bars.loc[mask]
-        return groups
-
-    async def _backfill_recent_sessions(self, history_store) -> None:
-        """Seed the history store from a data provider when the cache is cold, so
-        cross-day signals (stability, hit-rate) work on day one. Redis stays a
-        short-term rolling cache; the provider is the source of truth.
-
-        Source is settings.HISTORY_BACKFILL_SOURCE: "provider" (DATA_PROVIDER),
-        "yahoo" (force Yahoo), or "none" (disabled).
-        """
-        if not getattr(settings, "HISTORY_BACKFILL_ENABLED", True):
-            return
-        source = getattr(settings, "HISTORY_BACKFILL_SOURCE", "provider")
-        if source == "none":
-            return
-        min_sessions = getattr(settings, "HISTORY_BACKFILL_MIN_SESSIONS", 5)
-        try:
-            existing = await history_store.get_recent_sessions()
+            labels = et_dates(bars.index)
         except Exception:
-            logger.exception("[BACKFILL] could not read existing sessions")
-            existing = []
-        if existing and len(existing) >= min_sessions:
-            return  # cache already warm enough
+            logger.warning("[PREDICT] could not date bars; using them as-is")
+            return bars
+        newest = max(labels)
+        return bars.loc[[label == newest for label in labels]]
 
-        days = getattr(settings, "HISTORY_BACKFILL_DAYS", 7)
-        symbols = list(settings.ETF_UNIVERSE)
-        period = f"{days}d"
-        logger.info("[BACKFILL] cold cache (%d sessions) — seeding %s from %s",
-                    len(existing), period, source)
+    @staticmethod
+    def _intraday_decoupling(engine: LeadLagEngine, day: Optional[pd.DataFrame],
+                             fm: int, mlag: int, mbars: int) -> list:
+        """Drivers that tracked QQQ earlier today but broke ranks in the latest
+        stretch (``mbars`` + 2 bars of ``fm`` minutes). Empty until the day is
+        long enough to hold both a baseline and a recent window."""
+        if day is None or getattr(day, "empty", True):
+            return []
         try:
-            if source == "yahoo":
-                # bypass the provider router and the in-process throttle: backfill is
-                # rare (cold cache only) and needs its own wide-window frame.
-                frame = await asyncio.to_thread(
-                    self._download_intraday_history, symbols, period=period, interval="1m"
-                )
-            else:
-                frame = await self._fetch_history_from_provider(
-                    symbols, period=period, interval="1m"
-                )
+            day = day.sort_index()
+            cut = day.index[-1] - pd.Timedelta(minutes=fm * (mbars + 2))
+            earlier = day.loc[day.index <= cut]
+            recent = day.loc[day.index > cut]
+            base = engine.compute(earlier, freq_minutes=fm, max_lag=mlag, min_bars=mbars)
+            now = engine.compute(recent, freq_minutes=fm, max_lag=mlag, min_bars=mbars)
+            if base.get("status") != "ok" or now.get("status") != "ok":
+                return []
+            return engine.detect_decoupling(now, base)
         except Exception:
-            logger.exception("[BACKFILL] provider fetch failed")
-            return
-        if frame is None or getattr(frame, "empty", True):
-            logger.warning("[BACKFILL] no data returned; skipping seed")
-            return
-
-        seeded_bars = 0
-        groups = self._split_bars_by_et_date(frame.sort_index())
-        for date_label, sub in groups.items():
-            try:
-                seeded_bars += await history_store.seed_session(date_label, sub)
-            except Exception:
-                logger.exception("[BACKFILL] seed failed for %s", date_label)
-        logger.info("[BACKFILL] seeded %d bars across %d sessions from %s",
-                    seeded_bars, len(groups), source)
+            logger.warning("[PREDICT] decoupling check failed", exc_info=True)
+            return []
 
     async def fetch_intraday_history(self, symbols: List[str], period: str = "7d", interval: str = "1m") -> Optional[pd.DataFrame]:
         df = await self._fetch_history_from_provider(symbols, period=period, interval=interval)
@@ -894,18 +859,14 @@ class MarketDataService:
         logger.info("[PREDICT] computing prediction for universe=%s", settings.ETF_UNIVERSE)
         symbols = list(settings.ETF_UNIVERSE)
 
-        # Extended-hours window: pull a slightly wider span so the session frame
-        # spans pre/post-market bars; regular session uses today's bars only.
+        # Extended-hours window: pull a wider span so overnight / over a weekend
+        # the last session (with its after-hours) is still in the frame. Either
+        # way the engines only ever see ONE trading day: the newest ET date.
         period = "5d" if self._should_fetch_prepost() else "1d"
-        bars = await self.fetch_intraday_history(symbols, period=period, interval="1m")
+        bars = self._latest_day(
+            await self.fetch_intraday_history(symbols, period=period, interval="1m"))
 
         if history_store is not None:
-            try:
-                # Seed past sessions from the provider when the cache is cold so the
-                # cross-day signals work on day one (no multi-day self-collection wait).
-                await self._backfill_recent_sessions(history_store)
-            except Exception:
-                logger.exception("[PREDICT] backfill failed; continuing")
             try:
                 if bars is not None and not getattr(bars, "empty", True):
                     await history_store.append_bars(bars)
@@ -921,22 +882,14 @@ class MarketDataService:
 
         # Coarser-timeframe lead/lag (5m / 15m) — real leads emerge above 1m;
         # each also flags drivers that USUALLY track QQQ but broke ranks now
-        # (decoupling) vs a recent multi-day baseline. Default UI frame is 15m.
+        # (decoupling): tracked QQQ earlier today, broke ranks in the latest
+        # stretch. Default UI frame is 15m.
         lead_lag_tf: Dict[str, Any] = {}
         try:
             ll_engine = LeadLagEngine()
-            tf_baseline = None
-            if history_store is not None:
-                try:
-                    tf_baseline = await history_store.get_recent_bars()
-                except Exception:
-                    tf_baseline = None
             for key, fm, mlag, mbars in (("5min", 5, 3, 18), ("15min", 15, 2, 8)):
                 cur = ll_engine.compute(bars, freq_minutes=fm, max_lag=mlag, min_bars=mbars)
-                if tf_baseline is not None and not getattr(tf_baseline, "empty", True):
-                    base = ll_engine.compute(tf_baseline, freq_minutes=fm,
-                                             max_lag=mlag, min_bars=mbars)
-                    cur["decoupled"] = ll_engine.detect_decoupling(cur, base)
+                cur["decoupled"] = self._intraday_decoupling(ll_engine, bars, fm, mlag, mbars)
                 # streak filter: only confirm a leader once it recurs on N new bars
                 streak = self._update_leadlag_streak(key, cur.get("leader"),
                                                      cur.get("window_end"), fm)
@@ -981,32 +934,25 @@ class MarketDataService:
             logger.exception("[PREDICT] correlation regime failed; using warming_up")
             correlation_regime = CorrelationRegimeEngine()._empty("warming_up")
 
-        # Cross-session features need the history store. Without one they stay
-        # in a populated warming_up/gathering shape.
-        stability = StabilityEngine()._result(
-            "warming_up", None, "gathering", "Gathering data — 0 sessions so far."
-        )
-        hit_rate = HitRateEngine()._empty(
-            "warming_up", None, 5, "auto", "Gathering data — no history yet."
-        )
-        if history_store is not None:
-            try:
-                sessions = await history_store.get_recent_sessions()
-                stability = StabilityEngine().compute(sessions, lead_lag)
-            except Exception:
-                logger.exception("[PREDICT] stability failed; using warming_up")
-            try:
-                recent = await history_store.get_recent_bars()
-                # a CONFIRMED (streak) leader takes priority — hit-rate then scores
-                # follow-through on the repeating lead; otherwise fall back to the
-                # measured leader so the continuation stat stays available.
-                confirmed = (lead_lag_tf.get("15min") or {}).get("confirmed_leader")
-                hit_lead = {"leader": confirmed} if confirmed else lead_lag
-                hit_rate = HitRateEngine().compute(
-                    recent if recent is not None else bars, hit_lead
-                )
-            except Exception:
-                logger.exception("[PREDICT] hit_rate failed; using warming_up")
+        # Stability and hit-rate are measured within today's session too
+        # (pre-market -> after-hours); nothing intraday carries across days.
+        try:
+            stability = StabilityEngine().compute_intraday(bars, lead_lag)
+        except Exception:
+            logger.exception("[PREDICT] stability failed; using warming_up")
+            stability = StabilityEngine()._result(
+                "warming_up", None, "gathering", "Gathering data — 0 windows so far.")
+        try:
+            # a CONFIRMED (streak) leader takes priority — hit-rate then scores
+            # follow-through on the repeating lead; otherwise fall back to the
+            # measured leader so the continuation stat stays available.
+            confirmed = (lead_lag_tf.get("15min") or {}).get("confirmed_leader")
+            hit_lead = {"leader": confirmed} if confirmed else lead_lag
+            hit_rate = HitRateEngine().compute(bars, hit_lead)
+        except Exception:
+            logger.exception("[PREDICT] hit_rate failed; using warming_up")
+            hit_rate = HitRateEngine()._empty(
+                "warming_up", None, 5, "auto", "Gathering data — no bars yet today.")
 
         # Nasdaq-100 breadth — real constituent participation (own batch fetch).
         try:

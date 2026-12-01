@@ -163,25 +163,6 @@ class Settings:
     PROJECTION_HORIZON_MINUTES: int = _env_int("PROJECTION_HORIZON_MINUTES", 15)
     # Never call the Yahoo download path more often than this (seconds) — rate-limit guard.
     YAHOO_MIN_FETCH_INTERVAL_SECONDS: float = _env_float("YAHOO_MIN_FETCH_INTERVAL_SECONDS", 60.0)
-    # How many calendar days of intraday bars the history store retains.
-    # 7 matches the Yahoo 1m-history cap so a backfill fills the whole window.
-    HISTORY_RETENTION_DAYS: int = _env_int("HISTORY_RETENTION_DAYS", 7)
-
-    # --- Recent-session backfill -----------------------------------------
-    # Seed Redis from a data provider so the cross-day signals (stability,
-    # hit-rate) work on day one instead of waiting for self-collected sessions.
-    # Redis stays a short-term (~1 week) rolling cache cycled by TTL; the
-    # provider is the source of truth, a call away when the cache is cold.
-    HISTORY_BACKFILL_ENABLED: bool = os.getenv(
-        "HISTORY_BACKFILL_ENABLED", "true").lower() in ("1", "true", "yes")
-    # Where backfill bars come from: "provider" (use DATA_PROVIDER), "yahoo"
-    # (force Yahoo), or "none" (disable). Yahoo caps 1m history at ~7 days.
-    HISTORY_BACKFILL_SOURCE: str = os.getenv("HISTORY_BACKFILL_SOURCE", "provider").lower()
-    # Calendar days of 1m history to pull when seeding a cold cache.
-    HISTORY_BACKFILL_DAYS: int = _env_int("HISTORY_BACKFILL_DAYS", 7)
-    # Only backfill when fewer than this many sessions are already cached.
-    HISTORY_BACKFILL_MIN_SESSIONS: int = _env_int("HISTORY_BACKFILL_MIN_SESSIONS", 5)
-
     # --- Phase 2: driver attribution ---
     # The "engines under QQQ" to attribute its move to. Subset of ETF_UNIVERSE.
     DRIVER_SYMBOLS: List[str] = [
@@ -194,7 +175,10 @@ class Settings:
     CORR_COUPLED_THRESHOLD: float = _env_float("CORR_COUPLED_THRESHOLD", 0.6)
     CORR_FRAGMENTED_THRESHOLD: float = _env_float("CORR_FRAGMENTED_THRESHOLD", 0.3)
 
-    # --- Phase 2: stability (cross-day) ---
+    # --- Phase 2: stability (through today's session, in windows) ---
+    # 2h windows: 1h ones are too short for a stable 1m lead read (a constant
+    # planted leader only held ~40-70% of hourly windows vs ~90% at 2h).
+    STABILITY_WINDOW_MINUTES: int = _env_int("STABILITY_WINDOW_MINUTES", 120)
     STABILITY_LOOKBACK_DAYS: int = _env_int("STABILITY_LOOKBACK_DAYS", 5)
     STABILITY_MIN_SESSIONS: int = _env_int("STABILITY_MIN_SESSIONS", 2)
     STABILITY_LAG_TOLERANCE: int = _env_int("STABILITY_LAG_TOLERANCE", 2)  # minutes

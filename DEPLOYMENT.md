@@ -56,14 +56,16 @@ idempotent (re-running adopts the existing tunnel and re-applies ingress).
 
 ### The backend is a singleton
 
-`_poll_and_broadcast` runs forever: it fetches market data, writes
-`snapshot:latest` and `bars:<date>` into Redis, and pushes updates over
-websockets. That intraday bar history accumulates through the trading day and
-cannot be re-derived afterwards.
+`_poll_and_broadcast` runs forever: it fetches market data, keeps the current
+trading day's 1-minute bars (pre-market through after-hours) in memory, and
+pushes updates over websockets. Nothing intraday is kept across days, and by
+default nothing is written to Redis (`REDIS_URL` may be unset). Only the
+AI-dependency index carries across days, and it is computed from the
+provider's daily bars.
 
-**Only one backend may run against a given Upstash database at a time.** Two
-pollers writing the same `bars:<date>` clobber each other. If a Fly machine is
-still running from the old topology, stop it first (`make fly-stop`).
+**Run only one backend at a time.** Two pollers would each hit Yahoo and
+write the same once-a-day Supabase captures. If a Fly machine is still running
+from the old topology, stop it first (`make fly-stop`).
 
 ## Prerequisites
 

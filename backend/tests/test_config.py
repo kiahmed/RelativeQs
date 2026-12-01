@@ -51,7 +51,6 @@ def test_numeric_defaults():
     assert s.LEAD_LAG_CORR_THRESHOLD == 0.25
     assert s.PROJECTION_HORIZON_MINUTES == 15
     assert s.YAHOO_MIN_FETCH_INTERVAL_SECONDS == 60.0
-    assert s.HISTORY_RETENTION_DAYS == 7
 
 
 def test_parsing_expression_directly():

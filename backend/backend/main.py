@@ -88,7 +88,8 @@ async def shutdown_event():
     task = getattr(app.state, "_market_task", None)
     if task:
         task.cancel()
-    # push any bar history still waiting for its throttled Redis write
+    # push any opted-in key (REDIS_PERSIST_PREFIXES) still waiting for its
+    # throttled Redis write; a no-op by default
     try:
         from app.services.cache import RedisCache
         n = await RedisCache.flush_dirty()
@@ -139,9 +140,11 @@ async def _poll_and_broadcast():
     # Guard so the after-hours finalize writes at most once per calendar date
     # per process (the loop keeps spinning every poll interval after the close).
     finalized_date = None
-    # One history store for the loop's lifetime: it accumulates 1m bars across
-    # cycles so the lead/lag engine sees the whole session, not just one fetch.
-    history_store = IntradayHistoryStore(cache=cache)
+    # One history store for the loop's lifetime: it accumulates the current
+    # trading day's 1m bars (pre-market -> after-hours) in memory across cycles,
+    # so the engines see the whole day, not just one fetch. Nothing carries over
+    # to the next day.
+    history_store = IntradayHistoryStore()
     # Keep the cached payloads alive a few cycles longer than the poll interval
     # so one slow/failed fetch doesn't leave the API serving an empty cache.
     cache_ttl = max(int(settings.POLL_INTERVAL_SECONDS) * 3, 60)

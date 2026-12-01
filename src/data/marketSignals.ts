@@ -695,7 +695,7 @@ export type StabilityBadge = {
 
 /**
  * Derive a stability badge from the live prediction's `stability` section
- * (Phase-2 lead/lag cross-day persistence). Pure — falls back to a
+ * (Phase-2 lead/lag persistence through today's session). Pure — falls back to a
  * "gathering" slate badge when the section is missing/warming so the
  * lead/lag card always renders something sensible.
  */
@@ -706,7 +706,7 @@ export function deriveStabilityBadge(prediction: PredictionPayload | null): Stab
       verdict: 'gathering',
       tone: 'slate',
       label: 'Gathering',
-      message: 'Gathering cross-session data to gauge lead stability.',
+      message: "Gathering today's data to gauge lead stability.",
       ready: false,
     }
   }

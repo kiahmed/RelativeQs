@@ -98,9 +98,9 @@ deploy-fe: ## Deploy only the frontend to Vercel
 deploy-dry: ## Dry-run the full deploy (prints commands, runs nothing)
 	$(DEPLOY) -n -y
 
-# The backend is a SINGLETON poller: it writes bars:<date> and snapshot:latest
-# into the shared Upstash Redis. Fly and a local container must never run at
-# the same time or they clobber each other's bars. Stop Fly first.
+# The backend is a SINGLETON poller (it writes the once-a-day Supabase captures
+# and hits Yahoo every cycle). Fly and a local container must never run at the
+# same time. Stop Fly first.
 fly-stop: ## Stop the Fly machine(s) so the local backend is the only poller
 	@flyctl machine list --app $(FLY_APP) -q | xargs -r -n1 flyctl machine stop --app $(FLY_APP)
 	@flyctl machine list --app $(FLY_APP)

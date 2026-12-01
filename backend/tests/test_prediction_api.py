@@ -114,19 +114,15 @@ async def test_fetch_prediction_detects_planted_leader(market):
 
 @pytest.mark.asyncio
 async def test_fetch_prediction_with_history_store(market):
-    import fakeredis.aioredis
-    from app.services.cache import RedisCache
     from app.services.history_store import IntradayHistoryStore
 
-    cache = RedisCache()
-    cache._client = fakeredis.aioredis.FakeRedis()
-    store = IntradayHistoryStore(cache=cache, retention_days=5)
+    store = IntradayHistoryStore()
 
     pred = await market.fetch_prediction(history_store=store)
     _assert_payload_shape(pred)
     assert pred["status"] == "ok"
 
-    # The store now holds the session bars (today's ET key).
+    # The store now holds the session's bars (in memory).
     stored = await store.get_session_bars()
     assert stored is not None
     assert len(stored) > 0
@@ -174,59 +170,45 @@ def _assert_phase2_shape(pred):
 
 @pytest.mark.asyncio
 async def test_fetch_prediction_includes_phase2_sections(market):
-    """Without a history store the 5 sections are still present and populated
-    (cross-session ones degrade to warming_up/gathering)."""
+    """Without a history store the 5 sections are still present and populated:
+    stability and hit-rate run on the fetched day's bars alone."""
     pred = await market.fetch_prediction()
     _assert_payload_shape(pred)
     _assert_phase2_shape(pred)
-    # no store -> cross-session features have nothing to analyse yet
-    assert pred["stability"]["status"] in ("warming_up", "gathering")
-    assert pred["hit_rate"]["status"] in ("warming_up", "gathering", "no_leader")
+    # 240 bars = 2 two-hour windows with the planted SMH leader
+    assert pred["stability"]["status"] == "ok"
+    assert pred["stability"]["leader"] == "SMH"
+    assert pred["hit_rate"]["status"] in ("ok", "gathering", "no_leader")
 
 
 @pytest.mark.asyncio
-async def test_fetch_prediction_phase2_reaches_ok_with_history(market):
-    """Seed a fakeredis history store with >= STABILITY_MIN_SESSIONS synthetic
-    sessions (same planted SMH leader) across distinct ET dates so stability and
-    hit_rate reach status 'ok' (not just gathering). NO network."""
-    import fakeredis.aioredis
-    from datetime import datetime, timedelta
-    from zoneinfo import ZoneInfo
-
-    from app.services.cache import RedisCache
+async def test_fetch_prediction_phase2_reaches_ok_within_one_day(market, monkeypatch):
+    """One full extended day (04:00 pre-market -> 20:00 after-hours, the same
+    planted SMH leader throughout) is enough for stability and hit_rate to reach
+    'ok': both are measured within the day, no past sessions needed. NO network."""
     from app.services.history_store import IntradayHistoryStore
 
-    cache = RedisCache()
-    cache._client = fakeredis.aioredis.FakeRedis()
-    store = IntradayHistoryStore(cache=cache, retention_days=10)
+    day = make_synthetic_session(n_bars=960, symbols=list(settings.ETF_UNIVERSE),
+                                 seed=7, start="2026-06-02 04:00")
 
-    # Seed several past ET sessions directly under their bars:{date} keys. Each
-    # is a full synthetic session with the SAME planted leader (SMH @ 3min) so
-    # stability sees a persistent leader and hit_rate accumulates enough samples.
-    universe = list(settings.ETF_UNIVERSE)
-    today = datetime.now(ZoneInfo("America/New_York")).date()
-    n_seed = max(settings.STABILITY_MIN_SESSIONS + 1, 4)
-    for offset in range(1, n_seed + 1):
-        session_date = today - timedelta(days=offset)
-        bars = make_synthetic_session(
-            n_bars=240, symbols=universe, seed=100 + offset,
-            start=f"{session_date.isoformat()} 09:30",
-        )
-        cols = [s for s in universe if s in bars.columns]
-        payload = IntradayHistoryStore._frame_to_payload(bars[cols])
-        await cache.set(store._key(session_date.isoformat()), payload, expire=864000)
+    async def _full_day(self, symbols, period="7d", interval="1m"):
+        return day[[s for s in symbols if s in day.columns]]
 
-    # Now run fetch_prediction with the store (appends today's bars too).
+    monkeypatch.setattr(MarketDataService, "_fetch_history_from_provider", _full_day)
+    store = IntradayHistoryStore()
+
     pred = await market.fetch_prediction(history_store=store)
     _assert_payload_shape(pred)
     _assert_phase2_shape(pred)
+    assert pred["bars_used"] == 960
 
-    # >= min_sessions analysed with a persistent leader -> stability reaches ok.
+    # 8 two-hour windows, persistent leader -> stability reaches ok.
     assert pred["stability"]["status"] == "ok"
     assert pred["stability"]["sessions_analyzed"] >= settings.STABILITY_MIN_SESSIONS
     assert pred["stability"]["leader"] == "SMH"
+    assert "window" in pred["stability"]["message"] or pred["stability"]["verdict"] == "unstable"
 
-    # Multi-session concat -> enough samples -> hit_rate reaches ok.
+    # A full day of samples -> hit_rate reaches ok.
     assert pred["hit_rate"]["status"] == "ok"
     assert pred["hit_rate"]["leader"] == "SMH"
     assert pred["hit_rate"]["sample_size"] >= settings.HITRATE_MIN_SAMPLE
@@ -248,57 +230,29 @@ async def test_fetch_prediction_no_data(market, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_backfill_seeds_multiple_sessions_from_provider(market, monkeypatch):
-    """A cold cache is seeded from the provider's multi-day 1m pull, split into
-    one history-store key per ET date — so cross-day signals work on day one.
-    Fully offline (fakeredis + synthetic), no network."""
-    import fakeredis.aioredis
+@pytest.mark.parametrize("use_store", [True, False])
+async def test_multi_day_fetch_is_cut_to_the_newest_day(market, monkeypatch, use_store):
+    """Overnight / weekends the fetch spans several days (period=5d). The engines
+    must only ever see the newest ET day — never earlier sessions."""
     import pandas as pd
-    from datetime import datetime, timedelta
-    from zoneinfo import ZoneInfo
-    from app.services.cache import RedisCache
     from app.services.history_store import IntradayHistoryStore
 
-    # Dates relative to "today" (ET) so the recent-session window always covers them.
-    today = datetime.now(ZoneInfo("America/New_York"))
-    dates = [(today - timedelta(days=k)).strftime("%Y-%m-%d") for k in (2, 1, 0)]
-
     frames = [
-        make_synthetic_session(
-            n_bars=120, symbols=list(settings.ETF_UNIVERSE), start=f"{d} 09:30"
-        )
-        for d in dates
+        make_synthetic_session(n_bars=n, symbols=list(settings.ETF_UNIVERSE),
+                               seed=i, start=f"{d} 04:00")
+        for i, (d, n) in enumerate((("2026-05-28", 300), ("2026-05-29", 300),
+                                    ("2026-06-01", 180)))
     ]
     multi = pd.concat(frames).sort_index()
 
     async def _multi(self, symbols, period="7d", interval="1m"):
-        cols = [s for s in symbols if s in multi.columns]
-        return multi[cols]
+        return multi[[s for s in symbols if s in multi.columns]]
 
     monkeypatch.setattr(MarketDataService, "_fetch_history_from_provider", _multi)
+    store = IntradayHistoryStore() if use_store else None
 
-    cache = RedisCache()
-    cache._client = fakeredis.aioredis.FakeRedis()
-    store = IntradayHistoryStore(cache=cache, retention_days=10)
-
-    # cold cache -> backfill should seed every distinct ET date
-    await market._backfill_recent_sessions(store)
-
-    seeded = {d for d, _ in await store.get_recent_sessions(days=10)}
-    for d in dates:
-        assert d in seeded, f"{d} not seeded; got {seeded}"
-
-
-@pytest.mark.asyncio
-async def test_backfill_disabled_when_source_none(market, monkeypatch):
-    import fakeredis.aioredis
-    from app.services.cache import RedisCache
-    from app.services.history_store import IntradayHistoryStore
-
-    monkeypatch.setattr(settings, "HISTORY_BACKFILL_SOURCE", "none")
-    cache = RedisCache()
-    cache._client = fakeredis.aioredis.FakeRedis()
-    store = IntradayHistoryStore(cache=cache, retention_days=10)
-
-    await market._backfill_recent_sessions(store)
-    assert await store.get_recent_sessions(days=10) == []
+    pred = await market.fetch_prediction(history_store=store)
+    assert pred["bars_used"] == 180
+    if store is not None:
+        assert store.session_date == "2026-06-01"
+        assert len(await store.get_session_bars()) == 180

@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """Standalone incremental session simulation for the QQQ prediction engine.
 
-Runs the SAME pipeline as tests/test_simulation.py but outside pytest: it feeds
-a synthetic 240-bar session in 30-bar chunks (simulated poll cycles) through the
-IntradayHistoryStore (backed by in-memory fakeredis) and the three engines
-(lead/lag -> score -> projection), printing a per-chunk table.
+Runs the SAME pipeline as tests/test_simulation_phase2.py but outside pytest: it
+feeds ONE synthetic extended day (default 960 bars = 04:00 pre-market -> 20:00
+after-hours) in 30-bar chunks (simulated poll cycles) through the in-memory
+IntradayHistoryStore and all the engines, printing a per-chunk table. Like the
+live backend, nothing from earlier days is used.
 
-NO network calls. NO real Redis. Purely offline / synthetic.
+NO network calls. NO Redis. Purely offline / synthetic.
 
 Usage:
     python3 dev-utils/simulate-session.py
-    python3 dev-utils/simulate-session.py --bars 240 --chunk 30 --leader SMH \\
-            --lag 3 --drift 0.0015 --seed 42
+    python3 dev-utils/simulate-session.py --bars 960 --chunk 30 --seed 1
 
 Run from the repo root (it adds backend/ to sys.path automatically).
 """
@@ -26,12 +26,6 @@ _BACKEND = os.path.join(os.path.dirname(_HERE), "backend")
 if _BACKEND not in sys.path:
     sys.path.insert(0, _BACKEND)
 
-from datetime import datetime, timedelta  # noqa: E402
-from zoneinfo import ZoneInfo  # noqa: E402
-
-import fakeredis.aioredis  # noqa: E402
-
-from app.services.cache import RedisCache  # noqa: E402
 from app.services.history_store import IntradayHistoryStore  # noqa: E402
 from app.core.lead_lag import LeadLagEngine  # noqa: E402
 from app.core.intraday_score import IntradayScoreEngine  # noqa: E402
@@ -42,40 +36,18 @@ from app.core.correlation_regime import CorrelationRegimeEngine  # noqa: E402
 from app.core.stability import StabilityEngine  # noqa: E402
 from app.core.hit_rate import HitRateEngine  # noqa: E402
 
-from tests.synthetic import make_synthetic_session  # noqa: E402
 from tests.test_simulation_phase2 import (  # noqa: E402
-    make_broad_rally_session, DAY_SEEDS,
+    make_broad_rally_session, DAY_START,
 )
 
 
-def _et_date(offset_back: int) -> str:
-    today = datetime.now(ZoneInfo("America/New_York")).date()
-    return (today - timedelta(days=offset_back)).strftime("%Y-%m-%d")
-
-
 async def run(args) -> int:
-    # In-memory fakeredis -> no network, no real Redis.
-    cache = RedisCache()
-    cache._client = fakeredis.aioredis.FakeRedis()
-    store = IntradayHistoryStore(cache=cache, retention_days=10)
+    store = IntradayHistoryStore()
 
-    # --- seed prior sessions so stability / hit-rate reach "ok" --------- #
-    # Use the broad-rally generator (same planted SMH leader every day) so the
-    # Phase-2 sections demonstrate their "good" states. Dates are real-today
-    # relative so get_recent_sessions() finds them.
-    n_days = len(DAY_SEEDS)
-    session_dates = [_et_date(n_days - 1 - i) for i in range(n_days)]
-    today_date = session_dates[-1]
-    for ds, seed in zip(session_dates[:-1], DAY_SEEDS[:-1]):
-        prior = make_broad_rally_session(
-            n_bars=args.bars, seed=seed, start=ds + " 09:30")
-        await cache.set("bars:" + ds,
-                        IntradayHistoryStore._frame_to_payload(prior),
-                        expire=10 * 86400)
-
-    # today's session is fed in chunks (poll cycles)
+    # One extended day, broad-rally generator (planted SMH leader all day) so the
+    # Phase-2 sections demonstrate their "good" states; fed in chunks.
     session = make_broad_rally_session(
-        n_bars=args.bars, seed=DAY_SEEDS[-1], start=today_date + " 09:30")
+        n_bars=args.bars, seed=args.seed, start=DAY_START)
 
     lead_lag_engine = LeadLagEngine()
     score_engine = IntradayScoreEngine()
@@ -87,7 +59,7 @@ async def run(args) -> int:
     hr_engine = HitRateEngine()
 
     print(f"Planted (broad rally): leader=SMH lag=3m bars={args.bars} "
-          f"chunk={args.chunk} prior_sessions={n_days - 1} dates={session_dates}")
+          f"chunk={args.chunk} day={DAY_START[:10]} from {DAY_START[11:]} ET")
     header = (f"{'chunk':>5} {'bars':>4} {'status':>10} {'leader':>7} "
               f"{'lag':>3} {'verdict':>10} {'dir':>5} {'cur_price':>10} "
               f"{'proj_price':>11}")
@@ -118,10 +90,8 @@ async def run(args) -> int:
         attribution = attr_engine.compute(bars)
         confirmation = conf_engine.compute(bars, lead_lag, score)
         correlation = corr_engine.compute(bars)
-        sessions = await store.get_recent_sessions()
-        stability = stab_engine.compute(sessions, lead_lag)
-        recent = await store.get_recent_bars()
-        hit_rate = hr_engine.compute(recent, lead_lag)
+        stability = stab_engine.compute_intraday(bars, lead_lag)
+        hit_rate = hr_engine.compute(bars, lead_lag)
 
         _top = attribution["contributors"][0] if attribution["contributors"] else None
         _top_sym = _top["symbol"] if _top else None
@@ -139,7 +109,7 @@ async def run(args) -> int:
               f"reliable={correlation['signals_reliable']}")
         print(f"        #2 stability    : {stability['status']:>10} "
               f"verdict={stability['verdict']} "
-              f"sessions={stability['sessions_analyzed']} "
+              f"windows={stability['sessions_analyzed']} "
               f"persistence={stability['lead_persistence']:.2f} "
               f"median_lag={stability['median_lag']}")
         print(f"        #4 hit_rate     : {hit_rate['status']:>10} "
@@ -175,13 +145,9 @@ async def run(args) -> int:
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--bars", type=int, default=240)
+    p.add_argument("--bars", type=int, default=960)
     p.add_argument("--chunk", type=int, default=30)
-    p.add_argument("--leader", default="SMH")
-    p.add_argument("--lag", type=int, default=3)
-    p.add_argument("--strength", type=float, default=0.9)
-    p.add_argument("--drift", type=float, default=0.0015)
-    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--seed", type=int, default=1)
     args = p.parse_args()
     return asyncio.run(run(args))
 
